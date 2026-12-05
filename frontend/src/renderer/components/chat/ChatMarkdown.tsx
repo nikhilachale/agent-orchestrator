@@ -10,8 +10,9 @@
  *
  *   - Raw HTML is escaped, not rendered. Agent output is only as trustworthy as the
  *     files it just read, so `rehype-raw` is deliberately absent; markdown-only is
- *     the whole sanitization story and there is no schema to get wrong, with one
- *     exception: ```mermaid fences render as diagrams through `MermaidBlock`,
+ *     the whole sanitization story and there is no schema to get wrong. A bare
+ *     `<br>` tag is converted to a markdown line break (see `remark-html-breaks`),
+ *     never rendered as HTML. One further exception: ```mermaid fences render as diagrams through `MermaidBlock`,
  *     whose SVG passes through mermaid's strict mode plus DOMPurify with
  *     active-content tags forbidden. Syntax
  *     highlighting keeps that property — it renders a token tree as elements
@@ -40,6 +41,7 @@ import { WrapText } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { canonicalLanguage } from "../../lib/code-highlight";
 import { fenceOf } from "../../lib/markdown-fence";
+import { remarkHtmlBreaks } from "../../lib/remark-html-breaks";
 import {
 	isPotentialWorkspaceFileLink,
 	isWebLink,
@@ -67,8 +69,12 @@ export const ActivityTitle = memo(function ActivityTitle({ text }: { text: strin
 	);
 });
 
-/** GitHub-flavoured markdown: tables, strikethrough, task lists, autolinks. */
-const PLUGINS = [remarkGfm];
+/**
+ * GitHub-flavoured markdown: tables, strikethrough, task lists, autolinks — plus
+ * literal `<br>` tags as line breaks, the one HTML tag agents rely on (inside
+ * table cells). It becomes a markdown break node, not raw HTML.
+ */
+const PLUGINS = [remarkGfm, remarkHtmlBreaks];
 
 /**
  * Whether the prose is still arriving, for the fences inside it.

@@ -564,7 +564,7 @@
 	"cloudCredential.apiKeyHelp": "Erstelle einen Schlüssel unter <link/> und füge ihn hier ein.",
 	"cloudCredential.cancel": "Abbrechen",
 	"cloudCredential.chatgptLoginDescription": "Melde dich im Browser mit dem ChatGPT-Konto an, das dein Codex-Abo hat.",
-	"cloudCredential.googleLoginDescription": "Melde dich im Browser mit dem Google-Konto an, das du mit Antigravity nutzt.",
+	"cloudCredential.googleLoginDescription": "Die Anmeldung bei Antigravity ist noch nicht verfügbar.",
 	"cloudCredential.chatgptLoginUnavailable": "Ein Browserfenster wird geöffnet, damit Sie sich mit dem ChatGPT-Konto mit Ihrem Codex-Abonnement anmelden können. Es wird kein Zugriffstoken eingefügt oder angezeigt.",
 	"cloudCredential.connect": "Verbinden",
 	"cloudCredential.connecting": "Verbinden...",

@@ -113,6 +113,9 @@ export function CloudHarnessLoginPanel({ agent, account, onClose }: { agent: Clo
 		? t("cloudCredential.pasteApiKey", { provider: selectedMethod.provider })
 		: t("cloudCredential.pasteSetupToken");
 	const needsSecret = credentialType !== BROWSER_LOGIN;
+	// Keep Antigravity unavailable until packaged desktops have a supported
+	// OAuth exchange. The developer-only environment secret is not a rollout path.
+	const browserLoginAvailable = agent !== "agy";
 	const browserLoginPending = busy && !needsSecret;
 	const canSubmit = !busy && needsSecret && secret.trim() !== "";
 
@@ -166,7 +169,7 @@ export function CloudHarnessLoginPanel({ agent, account, onClose }: { agent: Clo
 	};
 
 	const loginWithBrowser = async () => {
-		if (busy) return;
+		if (busy || !browserLoginAvailable) return;
 		setBusy(true);
 		setError(null);
 		loginCancelledRef.current = false;
@@ -268,7 +271,7 @@ export function CloudHarnessLoginPanel({ agent, account, onClose }: { agent: Clo
 					</p>
 					<div className="flex shrink-0 items-center gap-2">
 						{cancelButton}
-						<Button type="button" size="sm" disabled={busy} onClick={() => void loginWithBrowser()}>
+						<Button type="button" size="sm" disabled={busy || !browserLoginAvailable} onClick={() => void loginWithBrowser()}>
 							{busy
 								? t("cloudCredential.waitingForBrowser")
 								: selectedMethod.kind === "browser"

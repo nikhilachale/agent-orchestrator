@@ -75,6 +75,16 @@ describe("CloudHarnessLoginPanel", () => {
 		bridgeMocks.openExternal.mockReset();
 	});
 
+	it.each([undefined, { id: "new" }, { id: "existing-agy", credentialType: "google_oauth" }])("gates Antigravity sign-in until a supported OAuth exchange ships (%j)", async (account) => {
+		const user = userEvent.setup();
+		renderPanel("agy", account);
+		expect(screen.getByText("Antigravity sign-in is not available yet.")).toBeInTheDocument();
+		const login = screen.getByRole("button", { name: "Log in with Google" });
+		expect(login).toBeDisabled();
+		await user.click(login);
+		expect(bridgeMocks.connectProviderAuth).not.toHaveBeenCalled();
+	});
+
 	it("defaults Claude Code to logging in with Anthropic and offers the fallbacks", () => {
 		renderPanel();
 		expect(screen.getByRole("button", { name: "Log in with Anthropic" })).toBeInTheDocument();

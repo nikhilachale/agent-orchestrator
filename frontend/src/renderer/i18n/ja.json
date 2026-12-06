@@ -564,7 +564,7 @@
 	"cloudCredential.apiKeyHelp": "<link/> でキーを作成し、ここに貼り付けてください。",
 	"cloudCredential.cancel": "キャンセル",
 	"cloudCredential.chatgptLoginDescription": "Codex サブスクリプションのある ChatGPT アカウントでブラウザからサインインします。",
-	"cloudCredential.googleLoginDescription": "Antigravity で使っている Google アカウントでブラウザからサインインします。",
+	"cloudCredential.googleLoginDescription": "Antigravity へのログインはまだ利用できません。",
 	"cloudCredential.chatgptLoginUnavailable": "ブラウザーウィンドウが開き、Codex サブスクリプションのある ChatGPT アカウントでログインできます。アクセストークンを貼り付けたり表示したりすることはありません。",
 	"cloudCredential.connect": "接続",
 	"cloudCredential.connecting": "接続中...",

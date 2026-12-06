@@ -921,7 +921,7 @@
 	"cloudCredential.apiKeyHelp": "Create a key at <link/>, then paste it here.",
 	"cloudCredential.cancel": "Cancel",
 	"cloudCredential.chatgptLoginDescription": "Sign in in the browser with the ChatGPT account that has your Codex subscription.",
-	"cloudCredential.googleLoginDescription": "Sign in in the browser with the Google account you use with Antigravity.",
+	"cloudCredential.googleLoginDescription": "Antigravity sign-in is not available yet.",
 	"cloudCredential.connect": "Connect",
 	"cloudCredential.connecting": "Connecting...",
 	"cloudCredential.failed": "Could not connect the credential. Please try again.",

@@ -12,6 +12,7 @@ import (
 )
 
 func TestClaudeSessionMetaAppendsWithoutReplacingPreset(t *testing.T) {
+	isolateClaudeConfig(t)
 	if got := claudeSessionMeta(acpdriver.LaunchConfig{}); got != nil {
 		t.Fatalf("empty prompt metadata = %#v", got)
 	}
@@ -26,6 +27,7 @@ func TestClaudeSessionMetaAppendsWithoutReplacingPreset(t *testing.T) {
 }
 
 func TestClaudeSessionMetaNeverIncludesReplayContext(t *testing.T) {
+	isolateClaudeConfig(t)
 	meta := claudeSessionMeta(acpdriver.LaunchConfig{SystemPrompt: "AO standing instructions"})
 	prompt := meta["systemPrompt"].(map[string]any)
 	if strings.Contains(prompt["append"].(string), "replayed-conversation") {

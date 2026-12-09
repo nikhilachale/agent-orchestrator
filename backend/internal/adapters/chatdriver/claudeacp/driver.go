@@ -115,17 +115,17 @@ func validateClaudeACPExecutable(binary, goos string) error {
 }
 
 func claudeSessionMeta(cfg acpdriver.LaunchConfig) map[string]any {
-	standing := strings.TrimSpace(cfg.SystemPrompt)
-	if standing == "" {
-		return nil
+	var meta map[string]any
+	if standing := strings.TrimSpace(cfg.SystemPrompt); standing != "" {
+		// Append AO's standing instructions to Claude Code's own prompt. Replacing
+		// the preset would discard Claude's native coding/tool instructions.
+		meta = map[string]any{
+			"systemPrompt": map[string]any{
+				"type": "preset", "preset": "claude_code", "append": standing,
+			},
+		}
 	}
-	// Append AO's standing instructions to Claude Code's own prompt. Replacing
-	// the preset would discard Claude's native coding/tool instructions.
-	return map[string]any{
-		"systemPrompt": map[string]any{
-			"type": "preset", "preset": "claude_code", "append": standing,
-		},
-	}
+	return withClaudeInChrome(meta, cfg)
 }
 
 func claudeSessionMode(permission ports.PermissionMode) string {

@@ -53,9 +53,17 @@ func piConfigDir() (string, bool) {
 	return filepath.Join(home, ".pi", "agent"), true
 }
 
+// piAuthEntry is one provider credential in Pi's auth.json. Pi stores either
+// {"type":"api_key","key":...} or, after a "Sign in with ..." login (for
+// example the Google AI Ultra plan, provider "google-ai-ultra"),
+// {"type":"oauth","access":...,"refresh":...,"expires":<ms>,...}. OAuth fields
+// are decoded loosely so an unexpected value in one entry cannot fail the probe.
 type piAuthEntry struct {
-	Type string `json:"type"`
-	Key  string `json:"key"`
+	Type    string `json:"type"`
+	Key     string `json:"key"`
+	Access  any    `json:"access"`
+	Refresh any    `json:"refresh"`
+	Expires any    `json:"expires"`
 }
 
 func piAuthJSONStatus(path string) (ports.AgentAuthStatus, bool, error) {
@@ -81,11 +89,33 @@ func piAuthJSONStatus(path string) (ports.AgentAuthStatus, bool, error) {
 		if strings.TrimSpace(provider) == "" {
 			continue
 		}
+		if entry.Type == "oauth" {
+			if piOAuthEntryIsUsable(entry) {
+				return ports.AgentAuthStatusAuthorized, true, nil
+			}
+			continue
+		}
 		if piAuthKeyIsResolved(entry.Key) {
 			return ports.AgentAuthStatusAuthorized, true, nil
 		}
 	}
 	return ports.AgentAuthStatusUnknown, false, nil
+}
+
+// piOAuthEntryIsUsable mirrors Pi's own auth.json validation for OAuth
+// credentials (string access and refresh tokens, numeric expiry) and also
+// requires a refresh token. An expired access token still counts: Pi refreshes
+// it on launch, so only the refresh token decides whether the login is usable.
+func piOAuthEntryIsUsable(entry piAuthEntry) bool {
+	if _, ok := entry.Access.(string); !ok {
+		return false
+	}
+	refresh, ok := entry.Refresh.(string)
+	if !ok || strings.TrimSpace(refresh) == "" {
+		return false
+	}
+	_, ok = entry.Expires.(float64)
+	return ok
 }
 
 func piAuthKeyIsResolved(key string) bool {

@@ -103,6 +103,47 @@ func TestOMPAgentDBAuthStatusAuthorizedWithEnabledCredential(t *testing.T) {
 	}
 }
 
+// omp stores "Sign in with ..." logins, including the Google AI Ultra plan
+// (provider "google-ai-ultra"), as oauth rows in agent.db rather than auth.json.
+func TestOMPAgentDBAuthStatusAuthorizedWithGoogleAIUltraOAuth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	_, err = db.Exec(`
+		CREATE TABLE auth_credentials (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			provider TEXT NOT NULL,
+			credential_type TEXT NOT NULL,
+			data TEXT NOT NULL,
+			salt TEXT DEFAULT NULL,
+			disabled_cause TEXT DEFAULT NULL,
+			identity_key TEXT DEFAULT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		INSERT INTO auth_credentials (provider, credential_type, data, identity_key, created_at, updated_at)
+		VALUES ('google-ai-ultra', 'oauth',
+			'{"access":"ya29.access","refresh":"1//refresh","expires":1700000000000}',
+			'email:user@gmail.com', 1, 1);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	status, ok, err := ompAgentDBAuthStatus(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || status != ports.AgentAuthStatusAuthorized {
+		t.Fatalf("status=%q ok=%v, want authorized true", status, ok)
+	}
+}
+
 func writeFile(t *testing.T, path string, contents string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {

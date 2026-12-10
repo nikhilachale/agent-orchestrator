@@ -49,7 +49,7 @@ The current daemon registers the following capabilities. Availability still depe
 | `pi` | Yes | Yes | Yes |
 | `kimchi` | Yes | Yes | Yes |
 | `prime-agent` | Yes | Yes | — |
-| `autohand` | Yes | Yes | Yes |
+| `autohand` | Yes | — | Yes |
 | `fx` | Yes | Yes | — |
 | `unreal-agent` | No | Yes | — |
 | `docker-agent` | No | Yes | — |
@@ -85,7 +85,7 @@ ao spawn --name fx-task --agent fx --mode tui
 
 ## Chat versus Terminal UI
 
-Unreal Agent and Docker Agent are Chat-only; the other worker adapters provide a terminal interface. Every harness has a Chat driver:
+Unreal Agent and Docker Agent are Chat-only; the other worker adapters provide a terminal interface. Every harness except Autohand, whose ACP adapter needs an `autohand login` account and is deferred to a follow-up, has a Chat driver:
 
 | Harness | Chat transport |
 | --- | --- |
@@ -109,7 +109,6 @@ Unreal Agent and Docker Agent are Chat-only; the other worker adapters provide a
 | `copilot` | Native ACP (`copilot --acp`) |
 | `agy` | Native ACP (Antigravity) |
 | `auggie` | Native ACP (`auggie --acp`) |
-| `autohand` | ACP adapter (`autohand-acp`) |
 | `cline` | Native ACP (`cline --acp`) |
 | `goose` | Native ACP (`goose acp`) |
 | `kilocode` | Native ACP (`kilocode acp`) |

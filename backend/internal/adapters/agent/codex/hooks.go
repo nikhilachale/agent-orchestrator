@@ -3,7 +3,6 @@ package codex
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/hookutil"
+	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentruntime"
 )
@@ -63,6 +64,7 @@ type codexHookEntry struct {
 type codexHookSpec struct {
 	Event   string
 	Command string
+	Matcher string
 }
 
 // codexManagedHooks is the source of truth for the hooks AO delivers. Event
@@ -72,6 +74,12 @@ var codexManagedHooks = []codexHookSpec{
 	{Event: "SessionStart", Command: codexHookCommandPrefix + "session-start"},
 	{Event: "UserPromptSubmit", Command: codexHookCommandPrefix + "user-prompt-submit"},
 	{Event: "PermissionRequest", Command: codexHookCommandPrefix + "permission-request"},
+	// Current Codex emits the canonical `spawn_agent` tool name. Keep the
+	// historical collaboration alias while older installed Codex builds drain
+	// their sessions, so both payloads reach the parser.
+	{Event: "PostToolUse", Command: codexHookCommandPrefix + "post-tool-use", Matcher: "^(spawn_agent|collaborationspawn_agent)$"},
+	{Event: "SubagentStart", Command: codexHookCommandPrefix + "subagent-start"},
+	{Event: "SubagentStop", Command: codexHookCommandPrefix + "subagent-stop"},
 	{Event: "Stop", Command: codexHookCommandPrefix + "stop"},
 }
 
@@ -80,14 +88,14 @@ var codexManagedHooks = []codexHookSpec{
 // hooks through a login shell, which may replace PATH, so every hook invokes
 // this exact AO executable instead of relying on a bare `ao` lookup.
 func appendSessionHookFlags(cmd *[]string) error {
-	executable, err := os.Executable()
+	executable, err := agentlaunch.Executable()
 	if err != nil {
-		return fmt.Errorf("resolve AO hook executable: %w", err)
+		return errors.Errorf("resolve Orchestrator hook executable: %w", err)
 	}
 	if !filepath.IsAbs(executable) {
 		executable, err = filepath.Abs(executable)
 		if err != nil {
-			return fmt.Errorf("make AO hook executable absolute: %w", err)
+			return errors.Errorf("make Orchestrator hook executable absolute: %w", err)
 		}
 	}
 	appendSessionHookFlagsForExecutable(cmd, executable)
@@ -98,8 +106,12 @@ func appendSessionHookFlagsForExecutable(cmd *[]string, executable string) {
 	prefix := shellQuoteHookExecutable(executable) + " hooks codex "
 	for _, spec := range codexManagedHooks {
 		action := strings.TrimPrefix(spec.Command, codexHookCommandPrefix)
-		flag := fmt.Sprintf(`hooks.%s=[{hooks=[{type="command",command=%s,timeout=%d}]}]`,
-			spec.Event, codexTOMLBasicString(prefix+action), codexHookTimeout)
+		matcher := ""
+		if spec.Matcher != "" {
+			matcher = "matcher=" + codexTOMLBasicString(spec.Matcher) + ","
+		}
+		flag := fmt.Sprintf(`hooks.%s=[{%shooks=[{type="command",command=%s,timeout=%d}]}]`,
+			spec.Event, matcher, codexTOMLBasicString(prefix+action), codexHookTimeout)
 		*cmd = append(*cmd, "-c", flag)
 	}
 }
@@ -186,7 +198,7 @@ func (p *Plugin) GetAgentHooks(ctx context.Context, cfg ports.WorkspaceHookConfi
 		return errors.New("codex.GetAgentHooks: WorkspacePath is required")
 	}
 	if err := removeLegacyWorkspaceHooks(cfg.WorkspacePath); err != nil {
-		return fmt.Errorf("codex.GetAgentHooks: %w", err)
+		return errors.Errorf("codex.GetAgentHooks: %w", err)
 	}
 	return nil
 }
@@ -202,7 +214,7 @@ func (p *Plugin) UninstallHooks(ctx context.Context, workspacePath string) error
 		return errors.New("codex.UninstallHooks: workspacePath is required")
 	}
 	if err := removeLegacyWorkspaceHooks(workspacePath); err != nil {
-		return fmt.Errorf("codex.UninstallHooks: %w", err)
+		return errors.Errorf("codex.UninstallHooks: %w", err)
 	}
 	return nil
 }
@@ -223,7 +235,7 @@ func removeLegacyWorkspaceHooks(workspacePath string) error {
 	for event, raw := range rawHooks {
 		var groups []codexMatcherGroup
 		if err := json.Unmarshal(raw, &groups); err != nil {
-			return fmt.Errorf("parse %s hooks: %w", event, err)
+			return errors.Errorf("parse %s hooks: %w", event, err)
 		}
 		kept := removeCodexManagedHooks(groups)
 		if countCodexHooks(kept) == countCodexHooks(groups) {
@@ -236,7 +248,7 @@ func removeLegacyWorkspaceHooks(workspacePath string) error {
 		}
 		data, err := json.Marshal(kept)
 		if err != nil {
-			return fmt.Errorf("encode %s hooks: %w", event, err)
+			return errors.Errorf("encode %s hooks: %w", event, err)
 		}
 		rawHooks[event] = data
 	}
@@ -262,13 +274,13 @@ func (p *Plugin) AreHooksInstalled(ctx context.Context, workspacePath string) (b
 	}
 	_, rawHooks, err := readCodexHooks(hooksPath)
 	if err != nil {
-		return false, fmt.Errorf("codex.AreHooksInstalled: %w", err)
+		return false, errors.Errorf("codex.AreHooksInstalled: %w", err)
 	}
 
 	for event, raw := range rawHooks {
 		var groups []codexMatcherGroup
 		if err := json.Unmarshal(raw, &groups); err != nil {
-			return false, fmt.Errorf("codex.AreHooksInstalled: parse %s hooks: %w", event, err)
+			return false, errors.Errorf("codex.AreHooksInstalled: parse %s hooks: %w", event, err)
 		}
 		for _, group := range groups {
 			for _, hook := range group.Hooks {
@@ -297,17 +309,17 @@ func readCodexHooks(hooksPath string) (topLevel, rawHooks map[string]json.RawMes
 		return topLevel, rawHooks, nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("read %s: %w", hooksPath, err)
+		return nil, nil, errors.Errorf("read %s: %w", hooksPath, err)
 	}
 	if strings.TrimSpace(string(data)) == "" {
 		return topLevel, rawHooks, nil
 	}
 	if err := json.Unmarshal(data, &topLevel); err != nil {
-		return nil, nil, fmt.Errorf("parse %s: %w", hooksPath, err)
+		return nil, nil, errors.Errorf("parse %s: %w", hooksPath, err)
 	}
 	if hooksRaw, ok := topLevel["hooks"]; ok {
 		if err := json.Unmarshal(hooksRaw, &rawHooks); err != nil {
-			return nil, nil, fmt.Errorf("parse hooks in %s: %w", hooksPath, err)
+			return nil, nil, errors.Errorf("parse hooks in %s: %w", hooksPath, err)
 		}
 	}
 	return topLevel, rawHooks, nil
@@ -321,21 +333,21 @@ func writeCodexHooks(hooksPath string, topLevel, rawHooks map[string]json.RawMes
 	} else {
 		hooksJSON, err := json.Marshal(rawHooks)
 		if err != nil {
-			return fmt.Errorf("encode hooks: %w", err)
+			return errors.Errorf("encode hooks: %w", err)
 		}
 		topLevel["hooks"] = hooksJSON
 	}
 
 	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o750); err != nil {
-		return fmt.Errorf("create hook dir: %w", err)
+		return errors.Errorf("create hook dir: %w", err)
 	}
 	data, err := json.MarshalIndent(topLevel, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode %s: %w", hooksPath, err)
+		return errors.Errorf("encode %s: %w", hooksPath, err)
 	}
 	data = append(data, '\n')
 	if err := hookutil.AtomicWriteFile(hooksPath, data, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", hooksPath, err)
+		return errors.Errorf("write %s: %w", hooksPath, err)
 	}
 	return nil
 }

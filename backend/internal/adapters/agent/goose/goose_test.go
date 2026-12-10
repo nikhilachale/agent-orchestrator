@@ -12,10 +12,12 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/binaryutil"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/hooksjson"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors/errorstest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
@@ -447,7 +449,7 @@ func TestGetRestoreCommandReadsAgentSessionID(t *testing.T) {
 	}
 	want := []string{
 		"env", "GOOSE_MODE=auto",
-		"goose", "run", "--system", "restore inline wins", "--resume", "--session-id", "20260720_1",
+		"goose", "session", "--system", "restore inline wins", "--resume", "--session-id", "20260720_1",
 	}
 	if !reflect.DeepEqual(cmd, want) {
 		t.Fatalf("restore cmd\nwant: %#v\n got: %#v", want, cmd)
@@ -576,6 +578,37 @@ func TestOfficialGooseBinaryRequiresPositiveBlockHelpSignature(t *testing.T) {
 			if got := isOfficialGooseBinary(context.Background(), testGooseBinaryPath()); got != tt.want {
 				t.Fatalf("isOfficialGooseBinary() = %v, want %v", got, tt.want)
 			}
+		})
+	}
+}
+
+func TestOfficialGooseBinaryAllowsSlowFirstLaunchWithinCallerDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    bool
+	}{
+		{name: "post-install verification", timeout: time.Minute, want: true},
+		{name: "short readiness check", timeout: 2 * time.Second, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previous := gooseIdentityCommand
+				gooseIdentityCommand = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+					select {
+					case <-time.After(12 * time.Second):
+						return []byte("Commands:\n  session\n  recipe\n"), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				defer func() { gooseIdentityCommand = previous }()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+				defer cancel()
+				if got := isOfficialGooseBinary(ctx, testGooseBinaryPath()); got != tc.want {
+					t.Fatalf("slow official binary accepted = %v, want %v", got, tc.want)
+				}
+			})
 		})
 	}
 }
@@ -1024,4 +1057,16 @@ func countGooseHookCommand(entries []hooksjson.MatcherGroup, command string) int
 		}
 	}
 	return count
+}
+
+func TestErrorOriginStack(t *testing.T) {
+	_, err := (&Plugin{resolvedBinary: "goose"}).GetLaunchCommand(context.Background(), ports.LaunchConfig{SystemPromptFile: filepath.Join(t.TempDir(), "missing.md")})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file cause lost: %v", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Fatalf("path error lost: %v", err)
+	}
+	errorstest.RequireOriginStack(t, err, "adapters/agent/goose")
 }

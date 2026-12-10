@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -47,22 +48,13 @@ func TestOpenPreMigratedRejectsNewEmptyDatabase(t *testing.T) {
 func TestOpenPreMigratedRejectsStaleMigrationVersion(t *testing.T) {
 	dataDir := t.TempDir()
 
-	// Create a database and migrate to a version behind the current one.
-	db, err := openRawDB(dataDir)
-	if err != nil {
-		t.Fatalf("open raw db: %v", err)
-	}
-	defer func() { _ = db.Close() }()
-
 	want, err := expectedMigrationVersion()
 	if err != nil {
 		t.Fatalf("expected migration version: %v", err)
 	}
-	// Migrate one version behind the latest.
-	upTo(t, db, want-1)
-
-	if err := db.Close(); err != nil {
-		t.Fatalf("close stale db: %v", err)
+	// Put a database one version behind the latest on disk.
+	if err := os.WriteFile(filepath.Join(dataDir, "ao.db"), migratedDatabaseSnapshot(t, want-1), 0o600); err != nil {
+		t.Fatalf("write stale db: %v", err)
 	}
 
 	_, err = OpenPreMigrated(dataDir)
@@ -75,7 +67,14 @@ func TestOpenPreMigratedRejectsStaleMigrationVersion(t *testing.T) {
 // returning the raw *sql.DB handle (caller must close it).
 func openMigratedTestDBIn(t *testing.T, dataDir string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db")+pragmas)
+	if _, err := os.Stat(filepath.Join(dataDir, "ao.db")); errors.Is(err, os.ErrNotExist) {
+		version, err := expectedMigrationVersion()
+		if err != nil {
+			t.Fatalf("expected migration version: %v", err)
+		}
+		return openMigratedDatabaseCopyAt(t, dataDir, version, pragmas)
+	}
+	db, err := sql.Open("sqlite", databaseURI(dataDir)+pragmas)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -85,19 +84,6 @@ func openMigratedTestDBIn(t *testing.T, dataDir string) *sql.DB {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
-}
-
-// openRawDB opens a bare SQLite connection in dataDir without running migrations.
-func openRawDB(dataDir string) (*sql.DB, error) {
-	if err := os.MkdirAll(dataDir, 0o750); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db")+pragmas)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	return db, nil
 }
 
 // createEmptyDatabase creates a minimal SQLite database file with no tables.

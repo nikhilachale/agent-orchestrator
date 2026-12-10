@@ -1,4 +1,4 @@
-import { render as rtlRender, screen } from "@testing-library/react";
+import { fireEvent, render as rtlRender, screen } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "../stores/ui-store";
@@ -20,6 +20,7 @@ const { history } = vi.hoisted(() => ({
 
 vi.mock("@tanstack/react-router", () => ({
 	useCanGoBack: () => false,
+	useNavigate: () => vi.fn(),
 	useRouter: () => ({ history }),
 }));
 
@@ -30,40 +31,91 @@ vi.mock("../lib/platform", () => ({
 
 describe("TitlebarNav", () => {
 	beforeEach(() => {
-		useUiStore.setState({ isSidebarOpen: true });
+		useUiStore.setState({ isSidebarOpen: true, developerMode: false, leftSidebarV2: false });
 	});
 
-	it("uses the compact sidebar-aligned chrome row in native fullscreen", () => {
-		const { container } = render(<TitlebarNav isFullScreen />);
-
-		const nav = container.querySelector('[data-slot="titlebar-nav"]');
-		expect(nav).toHaveClass("left-titlebar-cluster-left-fullscreen", "h-traffic-light-clearance-fullscreen", "top-0");
-		expect(nav).not.toHaveClass("h-traffic-light-clearance");
-		expect(screen.getByRole("button", { name: "Go back" })).toHaveClass("disabled:opacity-55");
+	it.each([false, true])("keeps the same header row with sidebar open=%s", (open) => {
+		useUiStore.setState({ isSidebarOpen: open });
+		const { container, rerender } = render(<TitlebarNav />);
+		const nav = screen.getByRole("navigation", { name: "Window navigation" });
+		expect(nav).toHaveAttribute("data-slot", "titlebar-nav");
+		if (open) expect(nav).toContainElement(container.querySelector("[data-brand-label]"));
+		expect(nav).toHaveClass("top-0", "h-traffic-light-clearance", "left-titlebar-cluster-left");
+		rerender(<TooltipProvider><TitlebarNav isFullScreen /></TooltipProvider>);
+		expect(nav).toHaveClass("top-0", "h-traffic-light-clearance", "left-titlebar-cluster-left-fullscreen");
+		// The brand and the history arrows trade places; the hidden one is inert and
+		// aria-hidden (it collapses to width 0 rather than unmounting).
+		const brand = container.querySelector('[data-slot="titlebar-brand"]');
+		const history = container.querySelector('[data-slot="titlebar-history"]');
+		expect(brand?.hasAttribute("aria-hidden")).toBe(!open);
+		expect(history?.hasAttribute("aria-hidden")).toBe(open);
+		if (!open) expect(screen.getByRole("button", { name: "Go back" })).toBeDisabled();
 	});
 
-	it("centers collapsed fullscreen navigation on the inset session topbar", () => {
+	it("places Left sidebar v2's toggle from the sidebar's own width, so a resized or restored width moves it", () => {
+		useUiStore.setState({ developerMode: true, leftSidebarV2: true });
+		const sidebar = document.createElement("div");
+		sidebar.setAttribute("data-slot", "sidebar-container");
+		Object.defineProperty(sidebar, "offsetWidth", { configurable: true, value: 320 });
+		document.body.append(sidebar);
+		try {
+			render(<TitlebarNav />);
+			expect(screen.getByRole("navigation", { name: "Window navigation" }).style.left).toBe("280px");
+		} finally {
+			sidebar.remove();
+		}
+	});
+
+	it("leaves only the toggle, at the sidebar's right end, while Left sidebar v2 is on and the sidebar is open", () => {
+		useUiStore.setState({ developerMode: true, leftSidebarV2: true });
+		const { container, rerender } = render(<TitlebarNav />);
+		const nav = screen.getByRole("navigation", { name: "Window navigation" });
+		// The brand is the sidebar's own top row, and the arrows wait for the sidebar to shut.
+		expect(container.querySelector("[data-brand-label]")).toBeNull();
+		expect(container.querySelector('[data-slot="titlebar-history"]')).toBeNull();
+		expect(screen.getByRole("button", { name: "Collapse sidebar" })).toBeInTheDocument();
+		expect(nav).not.toHaveClass("left-titlebar-cluster-left");
+		expect(nav.style.left).toBe("calc(var(--sidebar-width) - 40px)");
+		// Shut, it is the usual cluster beside the traffic lights.
 		useUiStore.setState({ isSidebarOpen: false });
-		const { container } = render(<TitlebarNav hasSessionTopbar isFullScreen />);
-
-		const nav = container.querySelector('[data-slot="titlebar-nav"]');
-		expect(nav).toHaveClass("top-1.5", "left-titlebar-cluster-left-fullscreen");
-		expect(nav).not.toHaveClass("top-0");
+		rerender(<TooltipProvider><TitlebarNav /></TooltipProvider>);
+		expect(screen.getByRole("navigation", { name: "Window navigation" })).toHaveClass("left-titlebar-cluster-left");
+		expect(screen.getByRole("button", { name: "Go back" })).toBeInTheDocument();
 	});
 
-	it("keeps expanded fullscreen navigation at the top of the sidebar chrome row", () => {
-		const { container } = render(<TitlebarNav hasSessionTopbar isFullScreen />);
-
-		const nav = container.querySelector('[data-slot="titlebar-nav"]');
-		expect(nav).toHaveClass("top-0");
-		expect(nav).not.toHaveClass("top-1.5");
-	});
-
-	it("retains the traffic-light geometry in a windowed macOS shell", () => {
+	it("keeps the brand in the titlebar when Left sidebar v2 is switched on without Developer mode", () => {
+		useUiStore.setState({ developerMode: false, leftSidebarV2: true });
 		const { container } = render(<TitlebarNav />);
-
-		const nav = container.querySelector('[data-slot="titlebar-nav"]');
-		expect(nav).toHaveClass("left-titlebar-cluster-left", "h-traffic-light-clearance", "-top-0.6");
+		expect(container.querySelector("[data-brand-label]")).not.toBeNull();
 	});
 
+	it("nudges the sidebar re-clamp when fullscreen or zoom moves the brand", () => {
+		const onResize = vi.fn();
+		window.addEventListener("resize", onResize);
+		const { rerender } = render(<TitlebarNav />);
+		expect(onResize).toHaveBeenCalledTimes(1);
+		rerender(<TooltipProvider><TitlebarNav isFullScreen /></TooltipProvider>);
+		expect(onResize).toHaveBeenCalledTimes(2);
+		rerender(<TooltipProvider><TitlebarNav zoomFactor={1.25} /></TooltipProvider>);
+		expect(onResize).toHaveBeenCalledTimes(3);
+		// No brand to fit while the sidebar is closed.
+		useUiStore.setState({ isSidebarOpen: false });
+		rerender(<TooltipProvider><TitlebarNav isFullScreen zoomFactor={1.25} /></TooltipProvider>);
+		expect(onResize).toHaveBeenCalledTimes(3);
+		window.removeEventListener("resize", onResize);
+	});
+
+	it("enables Settings Back even on home without route history", () => {
+		useUiStore.setState({ isSidebarOpen: false });
+		const onBack = vi.fn();
+		history.back.mockClear();
+		const { rerender } = render(<TitlebarNav historyLocked onBack={onBack} />);
+		const back = screen.getByRole("button", { name: "Go back" });
+		expect(back).toBeEnabled();
+		fireEvent.click(back);
+		expect(onBack).toHaveBeenCalledTimes(1);
+		expect(history.back).not.toHaveBeenCalled();
+		rerender(<TooltipProvider><TitlebarNav historyLocked /></TooltipProvider>);
+		expect(back).toBeDisabled();
+	});
 });

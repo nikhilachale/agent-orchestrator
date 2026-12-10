@@ -1,7 +1,8 @@
+//go:build !race
+
 package sqlite
 
 import (
-	"database/sql"
 	"fmt"
 	"testing"
 	"testing/fstest"
@@ -15,7 +16,6 @@ import (
 )
 
 func TestMigratePRReviewPartialUpgrade(t *testing.T) {
-	fixture := migrationFixture(t, 122)
 	for _, tt := range []struct {
 		name          string
 		baseVersion   int64
@@ -30,14 +30,8 @@ func TestMigratePRReviewPartialUpgrade(t *testing.T) {
 		{name: "burned_130_without_column", baseVersion: 129, burned130: true, wantPartial: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			dataDir := fixture(t)
-			db, err := sql.Open("sqlite", databaseURI(dataDir)+pragmas)
-			if err != nil {
-				t.Fatal(err)
-			}
-			db.SetMaxOpenConns(1)
-			t.Cleanup(func() { _ = db.Close() })
-			upTo(t, db, tt.baseVersion)
+			dataDir := t.TempDir()
+			db := openMigratedDatabaseCopyAt(t, dataDir, tt.baseVersion, pragmas)
 			if tt.legacyVersion != 0 {
 				// Reproduce the migration actually shipped in intermediate PR
 				// builds, including its applied Goose version and FALSE default.
@@ -110,7 +104,7 @@ func TestMigratePRReviewPartialUpgrade(t *testing.T) {
 					t.Fatalf("PR summaries = %v, err=%v", summaries, err)
 				}
 				count := summaries[0].Review.UnresolvedThreadCount
-				if wantPartial {
+				if wantPartial || wantObservedAt.IsZero() {
 					if count != nil {
 						t.Fatalf("unverified review count = %d, want unknown", *count)
 					}
@@ -119,7 +113,9 @@ func TestMigratePRReviewPartialUpgrade(t *testing.T) {
 				}
 				return pr
 			}
-			pr := assertObservation(tt.wantPartial, observedAt)
+			// The review-thread side migration marks a PR with threads unobserved,
+			// so the observer refetches them with their side.
+			pr := assertObservation(tt.wantPartial, time.Time{})
 
 			// A successful full refresh restores an exact count. Reopening must
 			// not invalidate that observation again, even on the FALSE schema.

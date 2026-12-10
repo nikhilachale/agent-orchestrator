@@ -4,7 +4,6 @@ package opencodeacp
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"strings"
 
@@ -13,7 +12,9 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/opencode"
 	acpdriver "github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/acp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/nativeacp"
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/opencodeidentity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -27,6 +28,9 @@ func New(plugin nativeacp.Plugin, log *slog.Logger) ports.ChatDriver {
 		SessionOptions:       sessionOptions,
 		PermissionPolicy:     permissionPolicy,
 		ValidateTurnSettings: validateTurnSettings,
+		DecodeProviderConversationID: func(providerID string) (string, error) {
+			return opencodeidentity.Decode(domain.HarnessOpenCode, providerID)
+		},
 	}, log)
 }
 
@@ -37,6 +41,31 @@ func configure(_ context.Context, cfg acpdriver.LaunchConfig) ([]string, map[str
 		return nil, nil, err
 	}
 	return []string{"acp"}, map[string]string{"OPENCODE_CONFIG_CONTENT": content}, nil
+}
+
+// DiscoverConfigOptions reads the same session catalog and inline config as
+// Chat startup, without sending a prompt or applying a model override.
+// OpenCode keeps every session/new in the user's history, so the probe session
+// is deleted afterwards: over ACP when advertised, else with the CLI.
+func DiscoverConfigOptions(ctx context.Context, request ports.AgentModelDiscoveryRequest, log *slog.Logger) ([]ports.ChatConfigOption, error) {
+	args, overrides, err := configure(ctx, acpdriver.LaunchConfig{Env: request.Env})
+	if err != nil {
+		return nil, err
+	}
+	env := make(map[string]string, len(request.Env)+len(overrides))
+	for key, value := range request.Env {
+		env[key] = value
+	}
+	for key, value := range overrides {
+		env[key] = value
+	}
+	launch := acpdriver.Launch{Command: request.Binary, Args: args, Env: env}
+	return acpdriver.DiscoverConfigOptionsWithoutHistory(ctx, launch, request.WorkingDir,
+		acpdriver.CommandProbeCleanup(launch, request.WorkingDir, deleteSessionArgs), log)
+}
+
+func deleteSessionArgs(sessionID string) []string {
+	return []string{"session", "delete", sessionID}
 }
 
 func sessionOptions(settings ports.ChatTurnSettings) []acpdriver.SessionOption {
@@ -66,7 +95,7 @@ func validateTurnSettings(_ ports.PermissionMode, settings ports.ChatTurnSetting
 	}
 	provider, model, found := strings.Cut(settings.Model, "/")
 	if !found || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" {
-		return fmt.Errorf("%w: OpenCode model %q must use provider/model format (for example, anthropic/claude-sonnet); select a full model ID from `opencode models`, or clear the model override to use Agent default", ports.ErrChatConfigOptionInvalid, settings.Model)
+		return errors.Errorf("%w: OpenCode model %q must use provider/model format (for example, anthropic/claude-sonnet); select a full model ID from `opencode models`, or clear the model override to use agent settings", ports.ErrChatConfigOptionInvalid, settings.Model)
 	}
 	return nil
 }
@@ -81,17 +110,10 @@ func permissionPolicy(
 	mode ports.PermissionMode,
 	params acpsdk.RequestPermissionRequest,
 ) (acpsdk.PermissionOptionId, bool) {
-	switch ports.NormalizePermissionMode(mode) {
-	case ports.PermissionModeAuto:
-	case ports.PermissionModeAcceptEdits:
-		var kind acpsdk.ToolKind
-		if params.ToolCall.Kind != nil {
-			kind = *params.ToolCall.Kind
-		}
-		if kind != acpsdk.ToolKindEdit && kind != acpsdk.ToolKindDelete && kind != acpsdk.ToolKindMove {
-			return "", false
-		}
-	default:
+	mode = ports.NormalizePermissionMode(mode)
+	kind := params.ToolCall.Kind
+	if mode != ports.PermissionModeAuto && (mode != ports.PermissionModeAcceptEdits || kind == nil ||
+		(*kind != acpsdk.ToolKindEdit && *kind != acpsdk.ToolKindDelete && *kind != acpsdk.ToolKindMove)) {
 		return "", false
 	}
 	// Once, not always: --auto answers each request and persists nothing.

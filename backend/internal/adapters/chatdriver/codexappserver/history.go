@@ -3,12 +3,12 @@ package codexappserver
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/codexappserver/codexproto"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -35,11 +35,10 @@ import (
 //	blank title            "thread name must not be empty"
 //	unloaded thread        "thread not found: <id>"
 //
-// thread/rollback is annotated DEPRECATED in the protocol schema, and the
-// provider's own `undo` experimental feature already reports stage "removed". It
-// works on 0.146.0. When it goes, the replacement is thread/fork with lastTurnId,
-// which yields a different thread id — something ChatRollbacker cannot report, so
-// that day needs a port change and not a swap of the call in here.
+// thread/rollback works on 0.146.0. Codex 0.162 replaces it with thread/revert,
+// taking {threadId, beforeTurnId} and retaining the prefix before that turn in
+// the same thread. Neither operation reverts workspace files. An unknown-method
+// refusal is safe to retry through revert; an ordinary refusal is not.
 
 // Asserted so a refactor cannot silently drop one of these: the service
 // feature-detects each interface, and a missing method would read as "the provider
@@ -77,7 +76,7 @@ func (e *providerRefusal) ChatRefusal() bool { return true }
 // would refuse anyway and saying so locally keeps the message about the caller's
 // input instead of about the protocol.
 func refuse(format string, args ...any) error {
-	return &providerRefusal{err: fmt.Errorf(format, args...)}
+	return &providerRefusal{err: errors.Errorf(format, args...)}
 }
 
 // asRefusal reclassifies a provider error when the provider itself said no.
@@ -111,10 +110,10 @@ func (c *conversation) ReadHistory(ctx context.Context) ([]ports.ChatEvent, erro
 		ThreadID:     c.threadID,
 		IncludeTurns: &includeTurns,
 	}, &resp); err != nil {
-		return nil, asRefusal(fmt.Errorf("thread/read history: %w", err))
+		return nil, asRefusal(errors.Errorf("thread/read history: %w", err))
 	}
 	if resp.Thread.ID != c.threadID {
-		return nil, fmt.Errorf("thread/read returned %q, requested %q", resp.Thread.ID, c.threadID)
+		return nil, errors.Errorf("thread/read returned %q, requested %q", resp.Thread.ID, c.threadID)
 	}
 	c.mu.Lock()
 	c.historyParentID = deref(resp.Thread.ForkedFromID)
@@ -122,12 +121,22 @@ func (c *conversation) ReadHistory(ctx context.Context) ([]ports.ChatEvent, erro
 	for _, turn := range resp.Thread.Turns {
 		state := turnStateFrom(string(turn.Status))
 		if state == domain.TurnStateRunning || state == domain.TurnStateQueued {
-			return nil, fmt.Errorf("%w: Codex turn %s is %s",
+			return nil, errors.Errorf("%w: Codex turn %s is %s",
 				ports.ErrChatHistoryUnsettled, turn.ID, turn.Status)
 		}
 	}
 
+	c.rememberBackgroundLaunchHistory(resp.Thread.Turns)
+
 	events := make([]ports.ChatEvent, 0, len(resp.Thread.Turns)*4)
+	citations := newCitationFormatter()
+	// Native history is a snapshot: collect references before projecting any
+	// message, regardless of where search items appear within its turns.
+	for _, turn := range resp.Thread.Turns {
+		for _, item := range turn.Items {
+			citations.observeItem(c.threadID, turn.ID, item)
+		}
+	}
 	for _, turn := range resp.Thread.Turns {
 		state := turnStateFrom(string(turn.Status))
 
@@ -177,9 +186,10 @@ func (c *conversation) ReadHistory(ctx context.Context) ([]ports.ChatEvent, erro
 				"item":     item,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("encode history item %s: %w", itemID, err)
+				return nil, errors.Errorf("encode history item %s: %w", itemID, err)
 			}
 			for eventIndex, event := range normalizeItem(params, true) {
+				event, _ = citations.formatEvent(c.threadID, event)
 				event.ProviderEventID = historyEventID(
 					c.threadID, turn.ID, "item", eventItemID, string(event.Kind), fmt.Sprint(eventIndex))
 				events = append(events, event)
@@ -333,7 +343,20 @@ func (c *conversation) Rollback(ctx context.Context, providerTurnID string) erro
 		"threadId": c.threadID,
 		"numTurns": discard,
 	}, nil); err != nil {
-		return asRefusal(fmt.Errorf("thread/rollback: %w", err))
+		var rpcErr *rpcError
+		if errors.As(err, &rpcErr) && (rpcErr.Code == -32601 ||
+			(rpcErr.Code == -32600 && strings.Contains(rpcErr.Message, "unknown variant `thread/rollback`"))) {
+			// Codex 0.162 replaced the count-based operation with an exclusive
+			// turn anchor. Only an unknown-method refusal permits this fallback;
+			// busy/validation/transport failures must never try another mutation.
+			if err := c.conn.request(ctx, "thread/revert", map[string]any{
+				"threadId": c.threadID, "beforeTurnId": providerTurnID,
+			}, nil); err != nil {
+				return asRefusal(errors.Errorf("thread/revert: %w", err))
+			}
+			return nil
+		}
+		return asRefusal(errors.Errorf("thread/rollback: %w", err))
 	}
 	return nil
 }
@@ -354,7 +377,7 @@ func (c *conversation) readTurns(ctx context.Context) ([]providerTurn, error) {
 		"threadId":     c.threadID,
 		"includeTurns": true,
 	}, &resp); err != nil {
-		return nil, asRefusal(fmt.Errorf("thread/read: %w", err))
+		return nil, asRefusal(errors.Errorf("thread/read: %w", err))
 	}
 	return resp.Thread.Turns, nil
 }
@@ -381,7 +404,7 @@ func (c *conversation) Fork(ctx context.Context, lastProviderTurnID *string) (st
 	// that are not there.
 	var resp codexproto.ThreadForkResponse
 	if err := c.conn.request(ctx, codexproto.MethodThreadFork, params, &resp); err != nil {
-		return "", asRefusal(fmt.Errorf("thread/fork: %w", err))
+		return "", asRefusal(errors.Errorf("thread/fork: %w", err))
 	}
 	if resp.Thread.ID == "" {
 		return "", errors.New("thread/fork returned no thread id")
@@ -409,7 +432,23 @@ func (c *conversation) SetTitle(ctx context.Context, title string) error {
 		"threadId": c.threadID,
 		"name":     trimmed,
 	}, nil); err != nil {
-		return asRefusal(fmt.Errorf("thread/name/set: %w", err))
+		return asRefusal(errors.Errorf("thread/name/set: %w", err))
 	}
 	return nil
+}
+
+func (c *conversation) DeleteFork(ctx context.Context, providerConversationID string) error {
+	id := strings.TrimSpace(providerConversationID)
+	if id == "" || id == c.threadID {
+		return errors.New("refusing to delete the active provider conversation")
+	}
+	err := c.conn.request(ctx, codexproto.MethodThreadDelete,
+		codexproto.ThreadDeleteParams{ThreadID: id}, nil)
+	// Cleanup runs after the child host stops and must tolerate an already
+	// deleted rollout, including a deletion whose acknowledgement was lost.
+	var refusal *rpcError
+	if errors.As(err, &refusal) && refusal.Code == -32600 && refusal.Message == "no rollout found for thread id "+id {
+		return nil
+	}
+	return err
 }

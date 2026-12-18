@@ -416,6 +416,7 @@ func TestPermissionConfigOptionsMapsAgyModesOntoApprovalTiers(t *testing.T) {
 			{Value: "accept-edits", Name: "Accept Edits"},
 			{Value: "auto_edit", Name: "Auto Edit"},
 			{Value: "yolo", Name: "YOLO"},
+			{Value: "ao-auto", Name: "Auto-approve"},
 		},
 	}}
 	got := permissionConfigOptions(domain.HarnessAgy, input)
@@ -427,6 +428,7 @@ func TestPermissionConfigOptionsMapsAgyModesOntoApprovalTiers(t *testing.T) {
 		{domain.PermissionModeAcceptEdits, "Accept edits"},
 		{domain.PermissionModeAcceptEdits, "Accept edits"},
 		{domain.PermissionModeAuto, "Auto-approve"},
+		{domain.PermissionModeAuto, "Auto-approve"},
 	}
 	for i, choice := range got[0].Choices {
 		if choice.PermissionMode != want[i].mode || choice.Name != want[i].name {
@@ -436,6 +438,11 @@ func TestPermissionConfigOptionsMapsAgyModesOntoApprovalTiers(t *testing.T) {
 	settings, _ := settingsFromConfigOptions(domain.HarnessAgy, domain.ConversationSettings{}, got)
 	if settings.ApprovalMode != domain.PermissionModeAuto {
 		t.Fatalf("settings approval = %q, want auto for yolo", settings.ApprovalMode)
+	}
+	got[0].Current.Select = "ao-auto"
+	kept, _ := settingsFromConfigOptions(domain.HarnessAgy, domain.ConversationSettings{ApprovalMode: domain.PermissionModeBypassPermissions}, got)
+	if kept.ApprovalMode != domain.PermissionModeBypassPermissions {
+		t.Fatalf("passive ao-auto echo = %q, want bypass-permissions preserved", kept.ApprovalMode)
 	}
 	if input[0].Choices[3].Name != "YOLO" {
 		t.Fatal("mutated provider catalog")

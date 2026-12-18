@@ -221,6 +221,7 @@ type conversation struct {
 	unofferedModel    string
 	permissionMode    ports.PermissionMode
 	permissionFor     PermissionPolicy
+	policyMode        *PolicyModeOption
 	initialPermission ports.PermissionMode
 	validateSettings  TurnSettingsValidator
 	extensionFor      ClientExtensionHandler
@@ -1099,6 +1100,9 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
 					return errors.Errorf("%w: session/set_mode %q", ErrACPSetterUnsupported, mode)
 				}
 				return errors.Errorf("set ACP session mode %q: %w", mode, err)
+			}
+			if offered, known := c.configOptionOffers("mode", mode); known && offered {
+				c.applyAcceptedConfigOption("mode", ports.ChatConfigOptionValue{Select: mode})
 			}
 		}
 	}

@@ -57,7 +57,10 @@ var modelVariantPattern = regexp.MustCompile(`^(.+)-(minimal|low|medium|high|xhi
 // that is a launch flag, and AO's approval can change between turns. 1.5.4's
 // `auto` still asks before a command leaves the terminal sandbox, so AO's
 // auto, which runs without asking, does not map onto it.
-const cliModeAcceptEdits = "accept-edits"
+const (
+	cliModeAcceptEdits = "accept-edits"
+	cliModeAutoApprove = "ao-auto"
+)
 
 // New constructs the Antigravity ACP Chat driver.
 func New(plugin Plugin, log *slog.Logger) ports.ChatDriver {
@@ -137,6 +140,7 @@ func buildConfig(plugin Plugin, resolve resolver, log *slog.Logger) acpdriver.Co
 		AfterInitialize:     afterInitialize(newAuthBootstrap(agy.GeminiHome, cliSignedIn(resolve.agyCLI))),
 		SessionMode:         sessionMode,
 		SessionModeForAgent: sessionModeForAgent,
+		PolicyMode:          policyModeForAgent,
 		OptionalDirectories: func(cfg acpdriver.LaunchConfig) []string {
 			if cfg.DisableTools {
 				return nil
@@ -208,6 +212,32 @@ func sessionModeForAgent(init acpsdk.InitializeResponse) func(ports.PermissionMo
 		default:
 			return ""
 		}
+	}
+}
+
+func policyModeForAgent(init acpsdk.InitializeResponse) *acpdriver.PolicyModeOption {
+	if !isCLIServer(init) {
+		return nil
+	}
+	return &acpdriver.PolicyModeOption{
+		Value:       cliModeAutoApprove,
+		Name:        "Auto-approve",
+		Description: "Approve edits and commands without asking.",
+		WireMode:    cliModeAcceptEdits,
+		NativeMode:  modeYolo,
+		Permission:  ports.PermissionModeAuto,
+		Matches: func(permission ports.PermissionMode) bool {
+			switch ports.NormalizePermissionMode(permission) {
+			case ports.PermissionModeAuto, ports.PermissionModeBypassPermissions:
+				return true
+			default:
+				return false
+			}
+		},
+		ModePermissions: map[string]ports.PermissionMode{
+			modeDefault:        ports.PermissionModeDefault,
+			cliModeAcceptEdits: ports.PermissionModeAcceptEdits,
+		},
 	}
 }
 

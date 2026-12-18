@@ -2076,6 +2076,43 @@ it("presents Antigravity model variants as Codex-style model and effort choices 
 	expect(options[0].choices).toHaveLength(4);
 });
 
+it("shows agy acp's Orchestrator-backed Auto-approve option in the pill and menu and preserves bypass on Remember", async () => {
+	const user = userEvent.setup();
+	const onChangeConfigOption = vi.fn();
+	const onRememberPermissions = vi.fn();
+	const options: ChatConfigOption[] = [
+		{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "ao-auto", choices: [
+			{ value: "default", name: "Use agent permissions", description: "Ask before edits and commands, per your permission settings.", permissionMode: "default" },
+			{ value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking.", permissionMode: "accept-edits" },
+			{ value: "ao-auto", name: "Auto-approve", description: "Approve edits and commands without asking.", permissionMode: "auto" },
+		] },
+	];
+	render(
+		<TurnSettingsBar
+			harness="agy"
+			models={[]}
+			settings={{ approvalMode: "bypass-permissions" }}
+			configOptions={options}
+			onChangeConfigOption={onChangeConfigOption}
+			onRememberPermissions={onRememberPermissions}
+			rememberedPermissionMode="bypass-permissions"
+			agentSwitch={{ projectId: "p", onPendingChange: vi.fn() }}
+		/>,
+	);
+	const pill = screen.getByRole("button", { name: "Approval policy for the next turn" });
+	expect(pill).toHaveTextContent("Auto-approve");
+	await user.click(pill);
+	const autoItem = screen.getByRole("menuitemradio", { name: /Auto-approve/ });
+	expect(autoItem).toHaveAttribute("aria-checked", "true");
+	expect(autoItem).toHaveTextContent("Approve edits and commands without asking.");
+	expect(screen.getByRole("switch", { name: "Remember for this project" })).toBeChecked();
+	await user.click(screen.getByRole("menuitemradio", { name: /Accept edits/ }));
+	expect(onChangeConfigOption).toHaveBeenCalledWith("mode", { value: "accept-edits" });
+	await user.click(pill);
+	await user.click(screen.getByRole("menuitemradio", { name: /Auto-approve/ }));
+	expect(onChangeConfigOption).toHaveBeenCalledWith("mode", { value: "ao-auto" });
+});
+
 describe("permissions for the agent picked for the next message", () => {
 	it("marks a mode the pending agent cannot run in and names the one it starts in", async () => {
 		const user = userEvent.setup();

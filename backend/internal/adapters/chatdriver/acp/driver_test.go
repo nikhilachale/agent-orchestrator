@@ -4495,6 +4495,175 @@ func TestACPDriverExposesAndMutatesAdvertisedConfigOptions(t *testing.T) {
 	}
 }
 
+func TestACPDriverPolicyModeOverlaysAutoApproveAndWiresPermissionPolicy(t *testing.T) {
+	policyOption := func(acpsdk.InitializeResponse) *PolicyModeOption {
+		return &PolicyModeOption{
+			Value:       "ao-auto",
+			Name:        "Auto-approve",
+			Description: "Approve edits and commands without asking.",
+			WireMode:    "accept-edits",
+			NativeMode:  "yolo",
+			Permission:  ports.PermissionModeAuto,
+			Matches: func(mode ports.PermissionMode) bool {
+				normalized := ports.NormalizePermissionMode(mode)
+				return normalized == ports.PermissionModeAuto || normalized == ports.PermissionModeBypassPermissions
+			},
+			ModePermissions: map[string]ports.PermissionMode{
+				"default":      ports.PermissionModeDefault,
+				"accept-edits": ports.PermissionModeAcceptEdits,
+			},
+		}
+	}
+	permissionPolicy := func(mode ports.PermissionMode, params acpsdk.RequestPermissionRequest) (acpsdk.PermissionOptionId, bool) {
+		switch ports.NormalizePermissionMode(mode) {
+		case ports.PermissionModeAuto, ports.PermissionModeBypassPermissions:
+		default:
+			return "", false
+		}
+		for _, option := range params.Options {
+			if option.Kind == acpsdk.PermissionOptionKindAllowOnce {
+				return option.OptionId, true
+			}
+		}
+		return "", false
+	}
+	modeFor := func(permission ports.PermissionMode) string {
+		if ports.NormalizePermissionMode(permission) == ports.PermissionModeDefault {
+			return "default"
+		}
+		return "accept-edits"
+	}
+
+	t.Run("start in auto and switch live", func(t *testing.T) {
+		agent := &fakeAgent{
+			newConfig: []acpsdk.SessionConfigOption{
+				selectConfigOption("mode", "Mode", "mode", "default", "default", "accept-edits"),
+			},
+		}
+		driver := New(Config{
+			Harness:          domain.HarnessAgy,
+			Capabilities:     ports.ChatCapabilities{ports.ChatCapabilityStreaming: true, ports.ChatCapabilityApprovals: true},
+			Probe:            func(context.Context) error { return nil },
+			Launch:           func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+			SessionMode:      modeFor,
+			PolicyMode:       policyOption,
+			PermissionPolicy: permissionPolicy,
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		driver.useTestProcess(fakeSpawn(agent))
+
+		opened, err := driver.Start(context.Background(), ports.ChatStartConfig{
+			WorkspacePath: t.TempDir(),
+			Permissions:   ports.PermissionModeAuto,
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer opened.Close()
+		_ = nextEvent(t, opened.Events())
+
+		configurer := opened.(ports.ChatConfigOptionController)
+		options, err := configurer.ListConfigOptions(context.Background())
+		if err != nil {
+			t.Fatalf("ListConfigOptions: %v", err)
+		}
+		if len(options) != 1 || options[0].Current.Select != "ao-auto" || len(options[0].Choices) != 3 {
+			t.Fatalf("initial options = %#v, want ao-auto active with 3 choices", options)
+		}
+
+		// Downgrade to accept-edits via SetConfigOption.
+		agent.mu.Lock()
+		agent.setConfig = []acpsdk.SessionConfigOption{
+			selectConfigOption("mode", "Mode", "mode", "accept-edits", "default", "accept-edits"),
+		}
+		agent.mu.Unlock()
+		options, err = configurer.SetConfigOption(context.Background(), "mode", ports.ChatConfigOptionValue{Select: "accept-edits"})
+		if err != nil {
+			t.Fatalf("SetConfigOption accept-edits: %v", err)
+		}
+		if options[0].Current.Select != "accept-edits" {
+			t.Fatalf("after downgrade current = %q, want accept-edits", options[0].Current.Select)
+		}
+
+		conv := opened.(*conversation)
+		conv.mu.Lock()
+		modeAfterDowngrade := conv.permissionMode
+		conv.mu.Unlock()
+		if modeAfterDowngrade != ports.PermissionModeAcceptEdits {
+			t.Fatalf("permissionMode after downgrade = %q, want accept-edits", modeAfterDowngrade)
+		}
+
+		// Upgrade to ao-auto via SetConfigOption: sends accept-edits on wire and enables permissionPolicy.
+		options, err = configurer.SetConfigOption(context.Background(), "mode", ports.ChatConfigOptionValue{Select: "ao-auto"})
+		if err != nil {
+			t.Fatalf("SetConfigOption ao-auto: %v", err)
+		}
+		if options[0].Current.Select != "ao-auto" {
+			t.Fatalf("after upgrade current = %q, want ao-auto", options[0].Current.Select)
+		}
+		agent.mu.Lock()
+		wireMode := agent.options["mode"]
+		agent.mu.Unlock()
+		if wireMode != "accept-edits" {
+			t.Fatalf("wire mode sent to agent = %q, want accept-edits", wireMode)
+		}
+
+		// Provider catalog echo of accept-edits must preserve ao-auto.
+		conv.replaceConfigOptions([]acpsdk.SessionConfigOption{
+			selectConfigOption("mode", "Mode", "mode", "accept-edits", "default", "accept-edits"),
+		})
+		options, err = configurer.ListConfigOptions(context.Background())
+		if err != nil {
+			t.Fatalf("ListConfigOptions after echo: %v", err)
+		}
+		if options[0].Current.Select != "ao-auto" {
+			t.Fatalf("after provider echo current = %q, want ao-auto", options[0].Current.Select)
+		}
+
+		// RequestPermission must auto-approve immediately.
+		resp, err := conv.RequestPermission(context.Background(), acpsdk.RequestPermissionRequest{
+			ToolCall: acpsdk.ToolCallUpdate{ToolCallId: "cmd-1", Kind: acpsdk.Ptr(acpsdk.ToolKindExecute)},
+			Options: []acpsdk.PermissionOption{{
+				OptionId: "allow-once", Name: "Allow", Kind: acpsdk.PermissionOptionKindAllowOnce,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("RequestPermission: %v", err)
+		}
+		if resp.Outcome.Selected == nil || resp.Outcome.Selected.OptionId != "allow-once" {
+			t.Fatalf("permission response = %#v, want allow-once", resp)
+		}
+	})
+
+	t.Run("native yolo skips overlay", func(t *testing.T) {
+		agent := &fakeAgent{
+			newConfig: []acpsdk.SessionConfigOption{
+				selectConfigOption("mode", "Mode", "mode", "default", "default", "accept-edits", "yolo"),
+			},
+		}
+		driver := New(Config{
+			Harness:      domain.HarnessAgy,
+			Capabilities: ports.ChatCapabilities{ports.ChatCapabilityStreaming: true},
+			Probe:        func(context.Context) error { return nil },
+			Launch:       func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+			PolicyMode:   policyOption,
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		driver.useTestProcess(fakeSpawn(agent))
+
+		opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer opened.Close()
+		options, err := opened.(ports.ChatConfigOptionController).ListConfigOptions(context.Background())
+		if err != nil {
+			t.Fatalf("ListConfigOptions: %v", err)
+		}
+		if len(options[0].Choices) != 3 || choiceOffered(options[0].Choices, "ao-auto") {
+			t.Fatalf("choices with native yolo = %#v, must not inject ao-auto", options[0].Choices)
+		}
+	})
+}
+
 func TestACPDriverConsumesLegacyKimiSelectorsOnSDK0135(t *testing.T) {
 	agent := &legacyKimiAgent{}
 	driver := New(Config{

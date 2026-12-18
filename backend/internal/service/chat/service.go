@@ -3210,8 +3210,9 @@ func settingsFromConfigOptions(
 				// agy acp reports accept-edits for AO's auto and bypass tiers too,
 				// so a passive echo must not downgrade them. An explicit mode
 				// selection is applied by explicitModeApproval.
-				if harness == domain.HarnessAgy && choice.Value == "accept-edits" &&
-					(settings.ApprovalMode == domain.PermissionModeAuto || settings.ApprovalMode == domain.PermissionModeBypassPermissions) {
+				if harness == domain.HarnessAgy &&
+					((choice.Value == "accept-edits" && (settings.ApprovalMode == domain.PermissionModeAuto || settings.ApprovalMode == domain.PermissionModeBypassPermissions)) ||
+						(choice.Value == "ao-auto" && settings.ApprovalMode == domain.PermissionModeBypassPermissions)) {
 					continue
 				}
 				next.ApprovalMode = choice.PermissionMode
@@ -3686,7 +3687,7 @@ func agyApprovalTier(value string) (domain.PermissionMode, string, bool) {
 		return domain.PermissionModeDefault, "Use agent permissions", true
 	case "accept-edits", "auto_edit":
 		return domain.PermissionModeAcceptEdits, "Accept edits", true
-	case "yolo":
+	case "yolo", "ao-auto":
 		return domain.PermissionModeAuto, "Auto-approve", true
 	default:
 		return "", "", false

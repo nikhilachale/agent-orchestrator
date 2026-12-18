@@ -82,6 +82,16 @@ func TestSessionModeForAgentMapsOntoAgyACPModes(t *testing.T) {
 			t.Errorf("agy acp mode(%q) = %q, want %q", mode, got, want)
 		}
 	}
+	if policyModeForAgent(legacy) != nil {
+		t.Fatal("the separate server already advertises yolo and must not get a policy overlay")
+	}
+	policy := policyModeForAgent(cli)
+	if policy == nil || policy.Value != "ao-auto" || policy.WireMode != "accept-edits" || policy.NativeMode != "yolo" {
+		t.Fatalf("policyModeForAgent(cli) = %#v", policy)
+	}
+	if !policy.Matches(ports.PermissionModeAuto) || !policy.Matches(ports.PermissionModeBypassPermissions) || policy.Matches(ports.PermissionModeAcceptEdits) {
+		t.Fatal("policyModeForAgent matches unexpected permission tiers")
+	}
 }
 
 func TestSteeringIsOfferedOnlyForAgyACP(t *testing.T) {

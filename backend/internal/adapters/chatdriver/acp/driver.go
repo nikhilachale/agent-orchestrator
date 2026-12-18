@@ -119,6 +119,9 @@ type Config struct {
 	// harness whose ACP servers name their modes differently. It overrides
 	// SessionMode when it returns a mapping.
 	SessionModeForAgent func(acpsdk.InitializeResponse) func(ports.PermissionMode) string
+	// PolicyMode exposes an Orchestrator permission tier in the ACP "mode"
+	// catalog when PermissionPolicy enforces it over a narrower wire mode.
+	PolicyMode func(acpsdk.InitializeResponse) *PolicyModeOption
 	// SuppressSessionModes drops the agent's mode surfaces from the
 	// config-option catalog: the legacy session-mode list and any
 	// mode-category config option. It is for agents whose modes are pure
@@ -342,6 +345,17 @@ type ReadOnlySession struct {
 	PermissionPolicy PermissionPolicy
 }
 
+type PolicyModeOption struct {
+	Value           string
+	Name            string
+	Description     string
+	WireMode        string
+	NativeMode      string
+	Permission      ports.PermissionMode
+	Matches         func(ports.PermissionMode) bool
+	ModePermissions map[string]ports.PermissionMode
+}
+
 // SessionOption is one ACP session configuration selection.
 type SessionOption struct {
 	ID    string
@@ -557,6 +571,13 @@ func (d *Driver) sessionPolicy(
 	return func(ports.PermissionMode) string { return session.Mode }, session.PermissionPolicy
 }
 
+func (d *Driver) policyMode(cfg LaunchConfig, init acpsdk.InitializeResponse) *PolicyModeOption {
+	if cfg.ReadOnly || d.cfg.PolicyMode == nil {
+		return nil
+	}
+	return d.cfg.PolicyMode(init)
+}
+
 // checkReadOnly refuses a read-only launch the binding cannot honor. A launch
 // with its tools disabled has nothing left to restrict.
 func (d *Driver) checkReadOnly(cfg LaunchConfig) error {
@@ -700,6 +721,7 @@ func (d *Driver) openNewSession(
 		return errors.New("ACP session/new returned no session id")
 	}
 	modeFor, permissionFor := d.sessionPolicy(launchCfg, init)
+	conv.policyMode = d.policyMode(launchCfg, init)
 	conv.start(
 		string(resp.SessionId), conversationCapabilities(d.cfg.Capabilities, init, steeringFor(d.cfg)),
 		modeFor, d.cfg.SessionOptions, permissionFor,
@@ -853,6 +875,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 		// gate opens, ahead of any frame.
 		conv.restoreAnnouncedSubagents(live.ClientState)
 		modeFor, permissionFor := d.sessionPolicy(launchCfg, init)
+		conv.policyMode = d.policyMode(launchCfg, init)
 		conv.start(
 			cfg.ProviderConversationID, conversationCapabilities(d.cfg.Capabilities, init, steeringFor(d.cfg)),
 			modeFor, d.cfg.SessionOptions, permissionFor,
@@ -957,6 +980,7 @@ func (d *Driver) resumeSession(
 	}
 	conv.hasDurableTurns = cfg.HasPriorTurns
 	modeFor, permissionFor := d.sessionPolicy(launchCfg, init)
+	conv.policyMode = d.policyMode(launchCfg, init)
 	conv.start(
 		cfg.ProviderConversationID, conversationCapabilities(d.cfg.Capabilities, init, steeringFor(d.cfg)),
 		modeFor, d.cfg.SessionOptions, permissionFor,

@@ -70,7 +70,8 @@ const APPROVAL_ORDER: ApprovalMode[] = [
 const AGY_APPROVAL_COPY: Record<ApprovalMode, { label: string; description?: string }> = {
 	...APPROVAL_COPY,
 	default: { label: "Ask for approval" },
-	"bypass-permissions": { label: "Auto-approve" },
+	auto: { label: "Auto-approve", description: "Approve edits and commands without asking." },
+	"bypass-permissions": { label: "Auto-approve", description: "Approve edits and commands without asking." },
 };
 
 // Hermes' default mode governs only its file-edit tool; ordinary shell commands
@@ -317,8 +318,10 @@ export function TurnSettingsBar({
 	// bypass-permissions (a many-to-one echo: both map to the same accept-edits choice),
 	// remember the effective AO tier rather than the catalog label. An explicit accept-edits
 	// selection — where settings.approvalMode is accept-edits — saves accept-edits as before.
-	const rememberMode = harness === "agy" && catalogMode === "accept-edits" && modeOption &&
-		(settings.approvalMode === "auto" || settings.approvalMode === "bypass-permissions")
+	const rememberMode = harness === "agy" && modeOption && (
+		(catalogMode === "accept-edits" && (settings.approvalMode === "auto" || settings.approvalMode === "bypass-permissions")) ||
+		(catalogMode === "auto" && settings.approvalMode === "bypass-permissions")
+	)
 		? settings.approvalMode
 		: catalogMode;
 	// Codex's default is Full access, which the project stores as bypass.

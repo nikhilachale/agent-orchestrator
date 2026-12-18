@@ -24,7 +24,7 @@ func (c *conversation) ListConfigOptions(ctx context.Context) ([]ports.ChatConfi
 	if c.closed {
 		return nil, errConversationClosed
 	}
-	return cloneConfigOptions(c.configOptions), nil
+	return applyPolicyModeOption(cloneConfigOptions(c.configOptions), c.policyMode, c.permissionMode), nil
 }
 
 // SetConfigOption applies exactly the type the provider advertised and replaces
@@ -46,10 +46,12 @@ func (c *conversation) SetConfigOption(
 	// new model's settings, such as Cursor's thinking and fast mode.
 	legacyModel := c.legacyModel && !c.modelConfigOption
 	legacyMode := c.legacyMode
+	policyMode := c.policyMode
 	var option *ports.ChatConfigOption
 	for i := range c.configOptions {
 		if c.configOptions[i].ID == id {
 			snapshot := c.configOptions[i]
+			snapshot.Choices = append([]ports.ChatConfigOptionChoice(nil), snapshot.Choices...)
 			option = &snapshot
 			break
 		}
@@ -64,6 +66,19 @@ func (c *conversation) SetConfigOption(
 	}
 	if option == nil {
 		return nil, errors.Errorf("%w: unknown ACP session config option %q", ports.ErrChatConfigOptionInvalid, id)
+	}
+	wireValue := value
+	var targetPermission ports.PermissionMode
+	updatePermission := false
+	if id == "mode" && value.Boolean == nil && policyMode != nil {
+		if value.Select == policyMode.Value && policyModeApplies(*option, policyMode) {
+			wireValue = ports.ChatConfigOptionValue{Select: policyMode.WireMode}
+			targetPermission = policyMode.Permission
+			updatePermission = true
+		} else if perm, ok := policyMode.ModePermissions[value.Select]; ok {
+			targetPermission = perm
+			updatePermission = true
+		}
 	}
 	if id == "model" && value.Boolean == nil {
 		if err := c.checkModelSwitch(ctx, value.Select); err != nil {
@@ -81,40 +96,43 @@ func (c *conversation) SetConfigOption(
 		return c.ListConfigOptions(ctx)
 	}
 	if id == "mode" && legacyMode {
-		if value.Boolean != nil || !choiceOffered(option.Choices, value.Select) {
+		if wireValue.Boolean != nil || !choiceOffered(option.Choices, wireValue.Select) {
 			return nil, errors.Errorf("%w: ACP session config option %q does not offer value %q", ports.ErrChatConfigOptionInvalid, id, value.Select)
 		}
 		if _, err := c.conn.SetSessionMode(ctx, acpsdk.SetSessionModeRequest{
-			SessionId: acpsdk.SessionId(sessionID), ModeId: acpsdk.SessionModeId(value.Select),
+			SessionId: acpsdk.SessionId(sessionID), ModeId: acpsdk.SessionModeId(wireValue.Select),
 		}); err != nil {
-			return nil, errors.Errorf("set ACP legacy session mode %q: %w", value.Select, err)
+			return nil, errors.Errorf("set ACP legacy session mode %q: %w", wireValue.Select, err)
 		}
-		c.applyAcceptedConfigOption(id, value)
+		if updatePermission {
+			c.setPermissionMode(targetPermission)
+		}
+		c.applyAcceptedConfigOption(id, wireValue)
 		return c.ListConfigOptions(ctx)
 	}
 
 	request := acpsdk.SetSessionConfigOptionRequest{}
 	switch option.Type {
 	case ports.ChatConfigOptionSelect:
-		if value.Boolean != nil {
+		if wireValue.Boolean != nil {
 			return nil, errors.Errorf("%w: ACP session config option %q requires a select value", ports.ErrChatConfigOptionInvalid, id)
 		}
-		if !choiceOffered(option.Choices, value.Select) {
+		if !choiceOffered(option.Choices, wireValue.Select) {
 			return nil, errors.Errorf("%w: ACP session config option %q does not offer value %q", ports.ErrChatConfigOptionInvalid, id, value.Select)
 		}
 		request.ValueId = &acpsdk.SetSessionConfigOptionValueId{
 			SessionId: acpsdk.SessionId(sessionID),
 			ConfigId:  acpsdk.SessionConfigId(id),
-			Value:     acpsdk.SessionConfigValueId(value.Select),
+			Value:     acpsdk.SessionConfigValueId(wireValue.Select),
 		}
 	case ports.ChatConfigOptionBoolean:
-		if value.Boolean == nil {
+		if wireValue.Boolean == nil {
 			return nil, errors.Errorf("%w: ACP session config option %q requires a boolean value", ports.ErrChatConfigOptionInvalid, id)
 		}
 		request.Boolean = &acpsdk.SetSessionConfigOptionBoolean{
 			SessionId: acpsdk.SessionId(sessionID),
 			ConfigId:  acpsdk.SessionConfigId(id),
-			Value:     *value.Boolean,
+			Value:     *wireValue.Boolean,
 		}
 	default:
 		return nil, errors.Errorf("%w: ACP session config option %q has unsupported type %q", ports.ErrChatConfigOptionInvalid, id, option.Type)
@@ -142,11 +160,61 @@ func (c *conversation) SetConfigOption(
 	// specifically require an authoritative provider-reported post-change catalog
 	// (such as safety guards during handoff) receive nil so they can fail closed.
 	if len(resp.ConfigOptions) == 0 {
-		c.applyAcceptedConfigOption(id, value)
+		if updatePermission {
+			c.setPermissionMode(targetPermission)
+		}
+		c.applyAcceptedConfigOption(id, wireValue)
 		return nil, nil
 	}
 	c.replaceConfigOptions(resp.ConfigOptions)
+	if updatePermission && c.configOptionCurrent("mode") == wireValue.Select {
+		c.setPermissionMode(targetPermission)
+	}
 	return c.ListConfigOptions(ctx)
+}
+
+func (c *conversation) setPermissionMode(mode ports.PermissionMode) {
+	c.mu.Lock()
+	c.permissionMode = ports.NormalizePermissionMode(mode)
+	c.mu.Unlock()
+}
+
+func policyModeApplies(option ports.ChatConfigOption, policy *PolicyModeOption) bool {
+	if policy == nil || option.ID != "mode" || option.Type != ports.ChatConfigOptionSelect {
+		return false
+	}
+	if !choiceOffered(option.Choices, policy.WireMode) || choiceOffered(option.Choices, policy.Value) {
+		return false
+	}
+	if policy.NativeMode != "" && choiceOffered(option.Choices, policy.NativeMode) {
+		return false
+	}
+	return true
+}
+
+func applyPolicyModeOption(
+	options []ports.ChatConfigOption,
+	policy *PolicyModeOption,
+	permission ports.PermissionMode,
+) []ports.ChatConfigOption {
+	if policy == nil {
+		return options
+	}
+	for i := range options {
+		if !policyModeApplies(options[i], policy) {
+			continue
+		}
+		options[i].Choices = append(options[i].Choices, ports.ChatConfigOptionChoice{
+			Value:       policy.Value,
+			Name:        policy.Name,
+			Description: policy.Description,
+		})
+		if options[i].Current.Select == policy.WireMode && policy.Matches != nil && policy.Matches(permission) {
+			options[i].Current.Select = policy.Value
+		}
+		break
+	}
+	return options
 }
 
 // replaceConfigOptions installs an authoritative catalog. Callers reach this

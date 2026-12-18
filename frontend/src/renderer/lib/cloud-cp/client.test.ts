@@ -185,6 +185,17 @@ describe("cloud control-plane data retention", () => {
 		expect(init).toMatchObject({ method: "GET" });
 	});
 
+	it("records the usage-limit handoff choice", async () => {
+		const choice = { accountHandoff: true, fallbackAgents: ["codex"] };
+		const fetchImpl = vi.fn().mockImplementation(async () => json(choice));
+		const client = createCloudCpClient({ baseUrl: "https://cloud.example.test", getToken: async () => "token", fetchImpl });
+		await expect(client.putUsageLimitHandoff(choice)).resolves.toEqual(choice);
+		const [url, init] = fetchImpl.mock.calls[0];
+		expect(url).toBe("https://cloud.example.test/api/cloud/v1/me/usage-limit-handoff");
+		expect(init).toMatchObject({ method: "PUT" });
+		expect(JSON.parse(String(init.body))).toEqual(choice);
+	});
+
 	it("records the default worker session interface", async () => {
 		const fetchImpl = vi.fn().mockImplementation(async () => json({ interfaceMode: "chat" }));
 		const client = createCloudCpClient({ baseUrl: "https://cloud.example.test", getToken: async () => "token", fetchImpl });

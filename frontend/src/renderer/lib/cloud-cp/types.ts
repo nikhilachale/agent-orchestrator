@@ -2201,6 +2201,17 @@ export interface CloudCpPutDefaultInterfaceRequest {
 	interfaceMode: CloudCpInterfaceMode;
 }
 
+/**
+ * PUT /me/usage-limit-handoff: what the user's Cloud Chat sessions do at their
+ * coding agent's usage limit, the desktop's "Move to another account at a
+ * usage limit" and "Switch agent at a usage limit" settings.
+ */
+export interface CloudCpUsageLimitHandoff {
+	accountHandoff: boolean;
+	/** Agents, in order, to switch to when no account can take the request. */
+	fallbackAgents: string[];
+}
+
 /** PUT /me/data-retention. */
 export interface CloudCpPutDataRetentionRequest {
 	/** One of `options`, or null to follow the deployment's default again. */

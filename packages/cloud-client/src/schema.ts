@@ -37,6 +37,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cloud/v1/me/usage-limit-handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** @description Records what the caller's Cloud Chat sessions do when their coding agent stops at its own provider usage limit, the desktop's "Move to another account at a usage limit" and "Switch agent at a usage limit" settings. With accountHandoff on, the session moves to another of the caller's signed-in accounts for the same agent that still has room and the refused request runs again there. When no account can take it, the session switches to the first of fallbackAgents the caller can run and the request runs again on it. Each account and agent is tried once per request. Both default off: the request waits for the limit's reset. The desktop sends it when either setting changes and when it connects. */
+        put: operations["putUsageLimitHandoff"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/cloud/v1/me/data-retention": {
         parameters: {
             query?: never;
@@ -8282,6 +8299,12 @@ export interface components {
         };
         /** @enum {string} */
         SessionInterfaceMode: "tui" | "chat";
+        UsageLimitHandoff: {
+            /** @description Move to another signed-in account of the same agent with room. */
+            accountHandoff: boolean;
+            /** @description Agents, in order, to switch to when no account can take the request. Empty is off. */
+            fallbackAgents: string[];
+        };
         PutDefaultInterfaceInput: {
             interfaceMode: components["schemas"]["SessionInterfaceMode"];
         };
@@ -11185,6 +11208,49 @@ export interface operations {
                 };
             };
             /** @description validation_error. interfaceMode is not tui or chat. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    putUsageLimitHandoff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UsageLimitHandoff"];
+            };
+        };
+        responses: {
+            /** @description The recorded choice, fallbackAgents de-duplicated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageLimitHandoff"];
+                };
+            };
+            /** @description unauthorized. The caller is not signed in. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description validation_error. An agent in fallbackAgents cannot run a Chat session it switches to, or there are more than 8. */
             422: {
                 headers: {
                     [name: string]: unknown;

@@ -702,6 +702,16 @@ describe("CloudClient", () => {
     expect(fetchMock.mock.calls[3]?.[1]).toMatchObject({ method: "PUT", body: JSON.stringify({ retentionDays: null }) });
   });
 
+  it("records the usage-limit handoff choice", async () => {
+    const choice = { accountHandoff: true, fallbackAgents: ["codex", "claude-code"] };
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(choice));
+    const client = createCloudClient({ baseUrl: "https://cloud.test", getAccessToken: () => "token", fetch: fetchMock });
+
+    await expect(client.putUsageLimitHandoff(choice)).resolves.toEqual(choice);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://cloud.test/api/cloud/v1/me/usage-limit-handoff");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: "PUT", body: JSON.stringify(choice) });
+  });
+
   it("records the default worker session interface", async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({ interfaceMode: "chat" }));
     const client = createCloudClient({ baseUrl: "https://cloud.test", getAccessToken: () => "token", fetch: fetchMock });

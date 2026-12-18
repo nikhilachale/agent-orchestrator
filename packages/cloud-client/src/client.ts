@@ -63,6 +63,7 @@ import type {
   PutAgentProviderConnectionInput,
   PutDataRetentionInput,
   PutDefaultInterfaceInput,
+  UsageLimitHandoff,
   RedactedProviderConnection,
   RequestOptions,
   Session,
@@ -199,6 +200,17 @@ export class CloudClient {
    */
   putDefaultInterface(input: PutDefaultInterfaceInput, options: RequestOptions = {}): Promise<PutDefaultInterfaceInput> {
     return this.request("/api/cloud/v1/me/default-interface", {
+      method: "PUT", body: input, signal: options.signal,
+    });
+  }
+
+  /**
+   * Records what the caller's Cloud Chat sessions do at their coding agent's
+   * usage limit: move to another account with room, then switch to the first
+   * fallback agent the caller can run.
+   */
+  putUsageLimitHandoff(input: UsageLimitHandoff, options: RequestOptions = {}): Promise<UsageLimitHandoff> {
+    return this.request("/api/cloud/v1/me/usage-limit-handoff", {
       method: "PUT", body: input, signal: options.signal,
     });
   }

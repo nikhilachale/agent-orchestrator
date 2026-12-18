@@ -137,6 +137,12 @@ func exactSessionTarget(id string) string {
 // exact-match target `=` avoids prefix collisions (see killSessionArgs). Each
 // #{pane_pid} is the pane's session-leader pid, used to reap the pane's
 // descendants when the session is destroyed.
+// listLivePanePIDsArgs lists each pane's pid with whether it is dead, so a
+// pane kept after its process exited (remain-on-exit) is not taken as live.
+func listLivePanePIDsArgs(id string) []string {
+	return []string{"list-panes", "-s", "-t", exactSessionTarget(id), "-F", "#{pane_pid} #{pane_dead}"}
+}
+
 func listPanePIDsArgs(id string) []string {
 	return []string{"list-panes", "-s", "-t", exactSessionTarget(id), "-F", "#{pane_pid}"}
 }
@@ -166,9 +172,8 @@ func capturePaneArgs(id string, lines int) []string {
 	return []string{"capture-pane", "-t", id, "-p", "-S", fmt.Sprintf("-%d", lines)}
 }
 
-// capturePaneStyledArgs preserves SGR sequences from the current viewport.
-// Safety checks must never interpret a historical composer as current input;
-// callers bound the number of returned viewport rows after capture.
-func capturePaneStyledArgs(id string) []string {
-	return []string{"capture-pane", "-e", "-t", id, "-p", "-S", "0"}
+// capturePaneStyledArgs preserves SGR sequences so callers can distinguish a
+// dim TUI placeholder from normal human-authored composer text.
+func capturePaneStyledArgs(id string, lines int) []string {
+	return []string{"capture-pane", "-e", "-t", id, "-p", "-S", fmt.Sprintf("-%d", lines)}
 }

@@ -2,11 +2,11 @@ package freebuff
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/modelcatalog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/terminalui"
@@ -15,11 +15,10 @@ import (
 
 const modelPickerHeading = "↑↓ choose model · Tab reasoning · Enter select · Esc cancel"
 
-// InitializeTerminal pins the startup seed through the native picker's
-// process-local selection. BeginStartup keeps the canonical seed unchanged
-// until this process has resolved it against its own server catalog. The
-// native label can differ from the compiled name (e.g. a dated model release),
-// so we reselect the row Freebuff itself resolved, then confirm its footer.
+// InitializeTerminal picks the requested model in the running session's native
+// /model picker, as a user would, then confirms the footer. AO never edits
+// Freebuff's settings file. The native label can differ from the compiled name
+// (e.g. a dated model release), so rows are matched by compatible label.
 func (p *Plugin) InitializeTerminal(ctx context.Context, cfg ports.LaunchConfig, terminal ports.AgentStartupTerminal) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -30,10 +29,10 @@ func (p *Plugin) InitializeTerminal(ctx context.Context, cfg ports.LaunchConfig,
 		var ok bool
 		model, ok = startupModel(modelID)
 		if !ok {
-			return fmt.Errorf("freebuff: cannot select unknown native model %q", modelID)
+			return errors.Errorf("freebuff: cannot select unknown native model %q", modelID)
 		}
 		if effort != "" && !containsString(model.Efforts, effort) {
-			return fmt.Errorf("freebuff: model %q does not offer reasoning effort %q", modelID, effort)
+			return errors.Errorf("freebuff: model %q does not offer reasoning effort %q", modelID, effort)
 		}
 		if !p.ownsStartup(cfg) {
 			return errors.New("freebuff: native model selection requires its active startup guard")
@@ -43,7 +42,7 @@ func (p *Plugin) InitializeTerminal(ctx context.Context, cfg ports.LaunchConfig,
 	_, err := waitStartupOutput(readyCtx, terminal, p.ComposerIsEmpty)
 	cancelReady()
 	if err != nil {
-		return fmt.Errorf("freebuff: wait for an empty native composer: %w", err)
+		return errors.Errorf("freebuff: wait for an empty native composer: %w", err)
 	}
 	if modelID == "" {
 		return nil
@@ -54,9 +53,9 @@ func (p *Plugin) InitializeTerminal(ctx context.Context, cfg ports.LaunchConfig,
 	if err != nil {
 		return err
 	}
-	nativeLabel, _ := focusedNativeModel(output)
-	if !compatibleNativeModelLabel(model.Label, nativeLabel) {
-		return fmt.Errorf("freebuff: canonical model %q resolved to unexpected native model %q", modelID, nativeLabel)
+	nativeLabel, err := focusNativeModel(selectionCtx, terminal, output, model.Label)
+	if err != nil {
+		return errors.Errorf("freebuff: select model %q: %w", modelID, err)
 	}
 	if effort != "" {
 		if err := selectNativeEffort(selectionCtx, terminal, nativeLabel, effort); err != nil {
@@ -66,12 +65,12 @@ func (p *Plugin) InitializeTerminal(ctx context.Context, cfg ports.LaunchConfig,
 	// Enter only selects the model. Freebuff waits for the user's first task
 	// before admission and any native spending confirmation.
 	if err := terminal.SendInput(selectionCtx, "\r"); err != nil {
-		return fmt.Errorf("freebuff: select native model: %w", err)
+		return errors.Errorf("freebuff: select native model: %w", err)
 	}
 	if _, err := waitStartupOutput(selectionCtx, terminal, func(output string) bool {
 		return p.ComposerIsEmpty(output) && nativeModelFooter(output, nativeLabel, effort)
 	}); err != nil {
-		return fmt.Errorf("freebuff: model %q selection was not confirmed: %w", nativeLabel, err)
+		return errors.Errorf("freebuff: model %q selection was not confirmed: %w", nativeLabel, err)
 	}
 	return nil
 }
@@ -82,30 +81,30 @@ func (p *Plugin) InitializeTerminal(ctx context.Context, cfg ports.LaunchConfig,
 // once the picker opens, no Enter in this helper can select a model.
 func openNativeModelPicker(ctx context.Context, terminal ports.AgentStartupTerminal) (string, error) {
 	if err := terminal.SendInput(ctx, "/model"); err != nil {
-		return "", fmt.Errorf("freebuff: open model picker: %w", err)
+		return "", errors.Errorf("freebuff: open model picker: %w", err)
 	}
 	output, err := waitStartupOutput(ctx, terminal, func(output string) bool {
 		_, opened := focusedNativeModel(output)
 		return opened || pendingModelCommand(output)
 	})
 	if err != nil {
-		return "", fmt.Errorf("freebuff: native model command was not rendered: %w", err)
+		return "", errors.Errorf("freebuff: native model command was not rendered: %w", err)
 	}
 	if _, opened := focusedNativeModel(output); opened {
 		return output, nil
 	}
 	if err := terminal.SendInput(ctx, "\r"); err != nil {
-		return "", fmt.Errorf("freebuff: open model picker: %w", err)
+		return "", errors.Errorf("freebuff: open model picker: %w", err)
 	}
 	var pendingSince time.Time
 	retries := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", fmt.Errorf("freebuff: native model picker was not confirmed: %w", err)
+			return "", errors.Errorf("freebuff: native model picker was not confirmed: %w", err)
 		}
 		output, err = terminal.Output(ctx)
 		if err != nil {
-			return "", fmt.Errorf("freebuff: read native model command: %w", err)
+			return "", errors.Errorf("freebuff: read native model command: %w", err)
 		}
 		if _, opened := focusedNativeModel(output); opened {
 			return output, nil
@@ -116,7 +115,7 @@ func openNativeModelPicker(ctx context.Context, terminal ports.AgentStartupTermi
 			}
 			if retries < 2 && time.Since(pendingSince) >= 750*time.Millisecond {
 				if err := terminal.SendInput(ctx, "\r"); err != nil {
-					return "", fmt.Errorf("freebuff: submit pending native model command: %w", err)
+					return "", errors.Errorf("freebuff: submit pending native model command: %w", err)
 				}
 				retries++
 				pendingSince = time.Time{}
@@ -125,9 +124,60 @@ func openNativeModelPicker(ctx context.Context, terminal ports.AgentStartupTermi
 			pendingSince = time.Time{}
 		}
 		if err := startupPause(ctx, 100*time.Millisecond); err != nil {
-			return "", fmt.Errorf("freebuff: native model picker was not confirmed: %w", err)
+			return "", errors.Errorf("freebuff: native model picker was not confirmed: %w", err)
 		}
 	}
+}
+
+// nativeModelNavigationSteps bounds picker navigation. The native picker lists
+// a handful of models; anything longer is an unknown surface.
+const nativeModelNavigationSteps = 24
+
+// nativeModelMoveSettle is how long a focus move may take to render before the
+// picker is treated as being at its first or last row.
+var nativeModelMoveSettle = 1500 * time.Millisecond
+
+// focusNativeModel moves the open picker's focus to the row whose label is
+// compatible with want. It walks down, then up, without wrapping, and stops at
+// a repeated row, so it fails rather than cycling when want is not offered.
+// It never presses Enter.
+func focusNativeModel(ctx context.Context, terminal ports.AgentStartupTerminal, output, want string) (string, error) {
+	focused, ok := focusedNativeModel(output)
+	if !ok {
+		return "", errors.New("native model picker changed while selecting a model")
+	}
+	seen := map[string]bool{}
+	for _, key := range []string{"\x1b[B", "\x1b[A"} {
+		for steps := 0; steps < nativeModelNavigationSteps; steps++ {
+			if compatibleNativeModelLabel(want, focused) {
+				return focused, nil
+			}
+			seen[focused] = true
+			if err := terminal.SendInput(ctx, key); err != nil {
+				return "", errors.Errorf("navigate native model picker: %w", err)
+			}
+			moveCtx, cancel := context.WithTimeout(ctx, nativeModelMoveSettle)
+			next, err := waitStartupOutput(moveCtx, terminal, func(output string) bool {
+				label, ok := focusedNativeModel(output)
+				return ok && label != focused
+			})
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return "", errors.Errorf("native model navigation was not confirmed: %w", err)
+				}
+				break // first or last row: try the other direction
+			}
+			focused, _ = focusedNativeModel(next)
+			if seen[focused] && key == "\x1b[B" {
+				break
+			}
+		}
+	}
+	if compatibleNativeModelLabel(want, focused) {
+		return focused, nil
+	}
+	return "", errors.Errorf("native picker does not offer %q", want)
 }
 
 func pendingModelCommand(output string) bool {
@@ -174,14 +224,14 @@ func startupModel(id string) (ports.AgentModelInfo, bool) {
 
 func selectNativeEffort(ctx context.Context, terminal ports.AgentStartupTerminal, model, effort string) error {
 	if err := terminal.SendInput(ctx, "\t"); err != nil {
-		return fmt.Errorf("freebuff: open reasoning picker: %w", err)
+		return errors.Errorf("freebuff: open reasoning picker: %w", err)
 	}
 	output, err := waitStartupOutput(ctx, terminal, func(output string) bool {
 		_, ok := focusedNativeEffort(output, model)
 		return ok
 	})
 	if err != nil {
-		return fmt.Errorf("freebuff: native reasoning picker was not confirmed: %w", err)
+		return errors.Errorf("freebuff: native reasoning picker was not confirmed: %w", err)
 	}
 	seen := map[string]bool{}
 	for steps := 0; steps < 8; steps++ {
@@ -193,31 +243,31 @@ func selectNativeEffort(ctx context.Context, terminal ports.AgentStartupTerminal
 			break
 		}
 		if seen[focused] {
-			return fmt.Errorf("freebuff: native picker does not offer reasoning effort %q", effort)
+			return errors.Errorf("freebuff: native picker does not offer reasoning effort %q", effort)
 		}
 		seen[focused] = true
 		if err := terminal.SendInput(ctx, "\x1b[B"); err != nil {
-			return fmt.Errorf("freebuff: navigate reasoning picker: %w", err)
+			return errors.Errorf("freebuff: navigate reasoning picker: %w", err)
 		}
 		output, err = waitStartupOutput(ctx, terminal, func(output string) bool {
 			next, ok := focusedNativeEffort(output, model)
 			return ok && next != focused
 		})
 		if err != nil {
-			return fmt.Errorf("freebuff: native reasoning navigation was not confirmed: %w", err)
+			return errors.Errorf("freebuff: native reasoning navigation was not confirmed: %w", err)
 		}
 	}
 	if focused, ok := focusedNativeEffort(output, model); !ok || focused != effort {
-		return fmt.Errorf("freebuff: native picker did not reach reasoning effort %q", effort)
+		return errors.Errorf("freebuff: native picker did not reach reasoning effort %q", effort)
 	}
 	if err := terminal.SendInput(ctx, "\r"); err != nil {
-		return fmt.Errorf("freebuff: save native reasoning effort: %w", err)
+		return errors.Errorf("freebuff: save native reasoning effort: %w", err)
 	}
 	if _, err := waitStartupOutput(ctx, terminal, func(output string) bool {
 		focused, ok := focusedNativeModel(output)
 		return ok && focused == model
 	}); err != nil {
-		return fmt.Errorf("freebuff: reasoning picker did not return to model selection: %w", err)
+		return errors.Errorf("freebuff: reasoning picker did not return to model selection: %w", err)
 	}
 	return nil
 }

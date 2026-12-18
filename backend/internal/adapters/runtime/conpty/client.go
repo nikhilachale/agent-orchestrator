@@ -6,14 +6,12 @@ package conpty
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net"
 	"syscall"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/inputdelay"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 const (
@@ -27,7 +25,10 @@ const (
 
 	dialTimeout      = 3 * time.Second
 	getOutputTimeout = 3 * time.Second
-	isAliveTimeout   = 2 * time.Second
+	// inputWriteTimeout bounds each terminal-input write, so a pty-host that
+	// stops reading fails the send instead of blocking its caller forever.
+	inputWriteTimeout = 3 * time.Second
+	isAliveTimeout    = 2 * time.Second
 )
 
 // dialHost opens a TCP connection to addr with a deadline. Callers close it.
@@ -40,6 +41,16 @@ func dialHostContext(ctx context.Context, addr string, timeout time.Duration) (n
 	return dialer.DialContext(ctx, "tcp", addr)
 }
 
+func isType(want byte) func(byte) bool {
+	return func(msgType byte) bool { return msgType == want }
+}
+
+// withControl prefixes a connection's first frame with MsgControlReq, so the
+// host sends it no replay and no terminal output.
+func withControl(frame []byte) []byte {
+	return append([]byte{MsgControlReq, 0, 0, 0, 0}, frame...)
+}
+
 // armClientDeadline bounds host I/O by both the client's transport timeout and
 // its caller context. AfterFunc also interrupts an in-flight Read immediately
 // when a context without an earlier deadline is cancelled.
@@ -49,196 +60,76 @@ func armClientDeadline(ctx context.Context, conn net.Conn, timeout time.Duration
 		deadline = contextDeadline
 	}
 	_ = conn.SetDeadline(deadline)
-	cancelled := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-		close(cancelled)
-	})
-	return func() {
-		if !stop() {
-			<-cancelled
-		}
-	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	return func() { _ = stop() }
 }
 
-// clientSendMessage chunks message by 512 runes, then sends Enter separately.
-// Once the first frame is accepted, finish the paste and Enter with a bounded
-// detached context: cancellation must not strand a partially pasted draft.
-func clientSendMessage(ctx context.Context, addr, message string) error {
-	return clientWriteInput(ctx, addr, message, true)
+// writeInputFrame writes one frame, failing once timeout passes without the
+// host reading it.
+func writeInputFrame(conn net.Conn, frame []byte, timeout time.Duration) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	_, err := conn.Write(frame)
+	return err
 }
 
-func clientSendInput(ctx context.Context, addr, input string) error {
-	return clientWriteInput(ctx, addr, input, false)
-}
-
-// clientWriteInput drains replay/live output while writing. Closing a socket
-// with unread replay can reset it before the host reads its queued input.
-// An ordered status request also proves that the host processed every input
-// frame before we close, rather than merely accepting bytes into TCP buffers.
-func clientWriteInput(ctx context.Context, addr, input string, message bool) error {
-	conn, err := dialHostContext(ctx, addr, dialTimeout)
+// clientSendMessage chunks message by 512 runes and sends each as a
+// MsgTerminalInput frame with 15ms gaps, then pauses 300ms and sends "\r".
+// Mirrors ptyHostSendMessage from pty-client.ts.
+func clientSendMessage(addr, message string) error {
+	conn, err := dialHost(addr, dialTimeout)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	if err := ctx.Err(); err != nil {
+	if err := writeInputFrame(conn, withControl(nil), inputWriteTimeout); err != nil {
 		return err
 	}
 
-	runes := []rune(input)
-	chunks := (len(runes) + ptyInputChunkRunes - 1) / ptyInputChunkRunes
-	budget := dialTimeout
-	if message {
-		budget += time.Duration(chunks)*ptyInputChunkDelay + inputdelay.ForMessage(input, ptyInputEnterDelay)
-	}
-	var stopCancellation func()
-	if message {
-		// Before the first accepted frame, cancellation may interrupt the
-		// write, but must not terminate the replay reader while we switch to
-		// detached completion after that write succeeds.
-		stopTransport := armClientDeadline(context.WithoutCancel(ctx), conn, budget)
-		if deadline, ok := ctx.Deadline(); ok && deadline.Before(time.Now().Add(budget)) {
-			_ = conn.SetWriteDeadline(deadline)
+	runes := []rune(message)
+	for i := 0; i < len(runes); i += ptyInputChunkRunes {
+		end := i + ptyInputChunkRunes
+		if end > len(runes) {
+			end = len(runes)
 		}
-		cancelled := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			_ = conn.SetWriteDeadline(time.Now())
-			close(cancelled)
-		})
-		stopCancellation = func() {
-			stopTransport()
-			if !stop() {
-				<-cancelled
-			}
-		}
-	} else {
-		stopCancellation = armClientDeadline(ctx, conn, budget)
-	}
-	completionCtx := ctx
-	cancelCompletion := func() {}
-	// Read the final callbacks at return: both change after the first frame.
-	defer func() {
-		cancelCompletion()
-		stopCancellation()
-	}()
-
-	type inputStatus struct {
-		status StatusPayload
-		err    error
-	}
-	statusC := make(chan inputStatus, 1)
-	readDone := make(chan error, 1)
-	parser := NewMessageParser(func(msgType byte, payload []byte) {
-		if msgType != MsgStatusRes {
-			return
-		}
-		var status StatusPayload
-		err := json.Unmarshal(payload, &status)
-		select {
-		case statusC <- inputStatus{status, err}:
-		default:
-		}
-	})
-	go func() {
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := conn.Read(buf)
-			if n > 0 {
-				parser.Feed(buf[:n])
-			}
-			if err != nil {
-				readDone <- err
-				return
-			}
-		}
-	}()
-
-	started := false
-	writeFrame := func(typ byte, payload []byte) error {
-		frame, err := EncodeMessage(typ, payload)
+		chunk := string(runes[i:end])
+		frame, err := EncodeMessage(MsgTerminalInput, []byte(chunk))
 		if err != nil {
 			return err
 		}
-		n, err := conn.Write(frame)
-		if err != nil {
+		if err := writeInputFrame(conn, frame, inputWriteTimeout); err != nil {
 			return err
 		}
-		if n != len(frame) {
-			return io.ErrShortWrite
-		}
-		if !started && message {
-			started = true
-			stopCancellation()
-			completionCtx, cancelCompletion = context.WithTimeout(context.WithoutCancel(ctx), budget) //nolint:gosec // G118: the outer deferred cleanup calls the reassigned cancel function.
-			stopCancellation = armClientDeadline(completionCtx, conn, budget)
-		}
-		return nil
-	}
-	pause := func(delay time.Duration) error {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			return nil
-		case <-completionCtx.Done():
-			return completionCtx.Err()
+		// Inter-chunk delay only between chunks, not after the last one.
+		if end < len(runes) {
+			time.Sleep(ptyInputChunkDelay)
 		}
 	}
-	if message {
-		for i := 0; i < len(runes); i += ptyInputChunkRunes {
-			end := min(i+ptyInputChunkRunes, len(runes))
-			if err := writeFrame(MsgTerminalInput, []byte(string(runes[i:end]))); err != nil {
-				return err
-			}
-			if end < len(runes) {
-				if err := pause(ptyInputChunkDelay); err != nil {
-					return err
-				}
-			}
-		}
-		if delay := inputdelay.ForMessage(input, ptyInputEnterDelay); delay > 0 {
-			if err := pause(delay); err != nil {
-				return err
-			}
-		}
-		input = "\r"
+
+	// Brief pause before Enter (matches TS: Enter sent as a separate frame).
+	// Skipped for an empty message — an Enter-only nudge has no paste to let
+	// settle, and the pause would only widen the guard-read→Enter window
+	// (mirrors the tmux runtime's enterDelay contract).
+	if delay := inputdelay.ForMessage(message, ptyInputEnterDelay); delay > 0 {
+		time.Sleep(delay)
 	}
-	if err := writeFrame(MsgTerminalInput, []byte(input)); err != nil {
+	frame, err := EncodeMessage(MsgTerminalInput, []byte("\r"))
+	if err != nil {
 		return err
 	}
-	if err := writeFrame(MsgStatusReq, nil); err != nil {
+	return writeInputFrame(conn, frame, inputWriteTimeout)
+}
+
+func clientSendInput(addr, input string) error {
+	conn, err := dialHost(addr, dialTimeout)
+	if err != nil {
 		return err
 	}
-	result := func(status inputStatus) error {
-		if status.err != nil {
-			return fmt.Errorf("confirm terminal input: %w", status.err)
-		}
-		// Exit status can be broadcast independently of our ordered request.
-		// It cannot prove acceptance, so fail rather than acknowledge lost input.
-		if !status.status.Alive {
-			return errors.New("terminal exited before input acceptance was confirmed")
-		}
-		return nil
+	defer func() { _ = conn.Close() }()
+	frame, err := EncodeMessage(MsgTerminalInput, []byte(input))
+	if err != nil {
+		return err
 	}
-	select {
-	case status := <-statusC:
-		return result(status)
-	case err := <-readDone:
-		// A response and EOF may arrive together; consume the response first.
-		select {
-		case status := <-statusC:
-			return result(status)
-		default:
-		}
-		if completionCtx.Err() != nil {
-			return completionCtx.Err()
-		}
-		if deadline, ok := completionCtx.Deadline(); ok && !time.Now().Before(deadline) {
-			return context.DeadlineExceeded
-		}
-		return fmt.Errorf("confirm terminal input: %w", err)
-	}
+	return writeInputFrame(conn, withControl(frame), inputWriteTimeout)
 }
 
 // clientGetOutput sends MsgGetOutputReq and reads frames until MsgGetOutputRes.
@@ -266,7 +157,7 @@ func clientReadOutput(ctx context.Context, addr string, lines int, requestType, 
 
 	req, _ := json.Marshal(GetOutputReq{Lines: lines})
 	reqFrame, _ := EncodeMessage(requestType, req) // req is small JSON, never overflows uint32
-	if _, err := conn.Write(reqFrame); err != nil {
+	if _, err := conn.Write(withControl(reqFrame)); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
@@ -274,12 +165,10 @@ func clientReadOutput(ctx context.Context, addr string, lines int, requestType, 
 	}
 
 	resultC := make(chan string, 1)
-	parser := NewMessageParser(func(msgType byte, payload []byte) {
-		if msgType == responseType {
-			select {
-			case resultC <- string(payload):
-			default:
-			}
+	parser := newFilteredParser(isType(responseType), func(_ byte, payload []byte) {
+		select {
+		case resultC <- string(payload):
+		default:
 		}
 	})
 
@@ -357,7 +246,7 @@ func clientStatusContext(ctx context.Context, addr string) (status StatusPayload
 	defer stopCancellation()
 
 	statusReqFrame, _ := EncodeMessage(MsgStatusReq, nil) // nil payload, never overflows
-	if _, err := conn.Write(statusReqFrame); err != nil {
+	if _, err := conn.Write(withControl(statusReqFrame)); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return StatusPayload{}, false, ctxErr
 		}
@@ -371,14 +260,12 @@ func clientStatusContext(ctx context.Context, addr string) (status StatusPayload
 		err     error
 	}
 	statusC := make(chan statusResult, 1)
-	parser := NewMessageParser(func(msgType byte, payload []byte) {
-		if msgType == MsgStatusRes {
-			var sp StatusPayload
-			decodeErr := json.Unmarshal(payload, &sp)
-			select {
-			case statusC <- statusResult{payload: sp, err: decodeErr}:
-			default:
-			}
+	parser := newFilteredParser(isType(MsgStatusRes), func(_ byte, payload []byte) {
+		var sp StatusPayload
+		decodeErr := json.Unmarshal(payload, &sp)
+		select {
+		case statusC <- statusResult{payload: sp, err: decodeErr}:
+		default:
 		}
 	})
 
@@ -446,13 +333,13 @@ func clientKill(addr string) error {
 		if isConnRefused(err) {
 			return nil
 		}
-		return fmt.Errorf("dial pty-host for kill: %w", err)
+		return errors.Errorf("dial pty-host for kill: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(isAliveTimeout))
 	killFrame, _ := EncodeMessage(MsgKillReq, nil) // nil payload, never overflows
-	if _, err := conn.Write(killFrame); err != nil {
-		return fmt.Errorf("write pty-host kill request: %w", err)
+	if _, err := conn.Write(withControl(killFrame)); err != nil {
+		return errors.Errorf("write pty-host kill request: %w", err)
 	}
 	return nil
 }
@@ -494,14 +381,10 @@ func clientWatchFrames(ctx context.Context, addr string, request, response byte,
 	if err != nil {
 		return err
 	}
-	if _, err := conn.Write(frame); err != nil {
+	if _, err := conn.Write(withControl(frame)); err != nil {
 		return err
 	}
-	parser := NewMessageParser(func(msgType byte, payload []byte) {
-		if msgType == response {
-			fn(payload)
-		}
-	})
+	parser := newFilteredParser(isType(response), func(_ byte, payload []byte) { fn(payload) })
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := conn.Read(buf)

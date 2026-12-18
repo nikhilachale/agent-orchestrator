@@ -2,8 +2,8 @@ package sessionmanager
 
 import (
 	"context"
-	"errors"
-	"fmt"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -39,7 +39,7 @@ func (m *Manager) initializeAgentTerminal(ctx context.Context, agent ports.Agent
 	}
 	if err := initializer.InitializeTerminal(ctx, cfg, startupTerminal{runtime: m.runtime, handle: handle}); err != nil {
 		m.logger.Warn("native terminal initialization failed", "sessionID", cfg.SessionID, "error", agentlaunch.RedactError(err, cfg.Env))
-		return fmt.Errorf("initialize native terminal: %w", err)
+		return errors.Errorf("initialize native terminal: %w", err)
 	}
 	return nil
 }

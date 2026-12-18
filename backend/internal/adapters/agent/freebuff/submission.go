@@ -3,7 +3,6 @@ package freebuff
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -176,7 +177,7 @@ func nativePromptAccepted(ctx context.Context, cfg ports.LaunchConfig, startedAt
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("freebuff: read first-turn acceptance: %w", err)
+		return false, errors.Errorf("freebuff: read first-turn acceptance: %w", err)
 	}
 	var state struct {
 		SessionState struct {

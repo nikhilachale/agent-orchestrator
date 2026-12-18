@@ -252,6 +252,12 @@ type Config struct {
 	// (AO_CLOUD_CONTROL_PLANE_URL). When set it must be an http(s) URL; empty
 	// means no control plane is configured, which keeps the cloud offering off.
 	CloudControlPlaneURL string
+	// CloudChromeRelay lets this machine's own Chrome serve the user's AO
+	// Cloud sessions (AO_CLOUD_CHROME_RELAY). Off by default: only when on
+	// does the daemon open its outbound relay connection to the control
+	// plane, and only once Chrome mode is available and the machine is linked
+	// to an account. A draft feature; the control plane must have it too.
+	CloudChromeRelay bool
 	// AgentBrowserURL is the host's agent browser (AO_AGENT_BROWSER_URL): the
 	// Chromium its sessions' agents drive, which clients show as the agent's
 	// tab through /sessions/{id}/agent-browser. A loopback http URL; empty
@@ -260,8 +266,8 @@ type Config struct {
 	// AgentBrowserToken is the agent browser's own credential
 	// (AO_AGENT_BROWSER_TOKEN). The daemon adds it; clients never see it.
 	AgentBrowserToken string
-	// TerminateOnPRMerge is the daemon-wide default for whether sessions auto-terminate
-	// when their PR is merged (AO_TERMINATE_ON_PR_MERGE). Nil falls back to hardcoded false.
+	// TerminateOnPRMerge is the daemon-wide default for whether worker sessions auto-terminate
+	// when their PR is merged (AO_TERMINATE_ON_PR_MERGE). Nil falls back to hardcoded true.
 	TerminateOnPRMerge *bool
 }
 
@@ -568,6 +574,13 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 		cfg.LocalOffering = v
+	}
+	if raw := os.Getenv("AO_CLOUD_CHROME_RELAY"); raw != "" {
+		v, err := parseToggleEnv("AO_CLOUD_CHROME_RELAY", raw)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.CloudChromeRelay = v
 	}
 	// The control-plane URL is public client configuration (like the WorkOS
 	// client id), so it ships as a baked default and the env var is only a

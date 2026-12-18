@@ -122,7 +122,7 @@ import { FilesActionsHostContext, FilesTopbarHostContext } from "./files-topbar-
 import { mergeVisibleInspectorTabOrder, normalizeInspectorOpenTabs, useUiStore } from "../stores/ui-store";
 import { aoBridge } from "../lib/bridge";
 import { isSettingsPageOpen, onDedicatedShortcut, useSessionShortcut } from "../hooks/useAppShortcut";
-import { leaveInspectorShortcutScope, tabShortcutsTargetInspector, useTabShortcutsTargetInspector } from "../lib/inspector-shortcut-scope";
+import { closeShortcutTargetsInspector, leaveInspectorShortcutScope, notifyInspectorShortcutScope, tabShortcutsTargetInspector, useCloseShortcutTargetsInspector } from "../lib/inspector-shortcut-scope";
 import { isMacPlatform } from "../lib/platform";
 import { useModularSidebarEnabled } from "../lib/modular-sidebar";
 import { beginPaneTabDrag } from "../lib/pane-drag";
@@ -674,7 +674,8 @@ export const SessionInspector = memo(function SessionInspector({
 	// The tab shortcuts act on these tabs while the person works in the sidebar
 	// (lib/inspector-shortcut-scope); the centre pane's own handlers stand aside.
 	const tabShortcutsLive = modularSidebar && Boolean(isInspectorVisible) && session !== undefined;
-	const inspectorScoped = useTabShortcutsTargetInspector();
+	const closeShortcutLive = Boolean(isInspectorVisible) && session !== undefined;
+	const closeInspectorScoped = useCloseShortcutTargetsInspector();
 	const tabShortcuts = useRef({ cycle: (_step: number) => {}, close: () => {}, reopen: () => {} });
 	tabShortcuts.current = {
 		cycle: (step) => {
@@ -683,7 +684,10 @@ export const SessionInspector = memo(function SessionInspector({
 			const index = ids.indexOf(view);
 			setView(ids[(Math.max(index, 0) + step + ids.length) % ids.length]!);
 		},
-		close: () => handleCloseTab(view),
+		close: () => {
+			if (modularSidebar) handleCloseTab(view);
+			else if (uiSessionId) useUiStore.getState().setInspectorOpen(uiSessionId, false);
+		},
 		reopen: () => {
 			const id = closedTabsRef.current.pop();
 			if (id) setView(id);
@@ -697,12 +701,19 @@ export const SessionInspector = memo(function SessionInspector({
 		const disposers = [
 			onDedicatedShortcut("previous-tab", (handler) => aoBridge.app.onPreviousTabShortcut(handler), when(() => tabShortcuts.current.cycle(-1))),
 			onDedicatedShortcut("next-tab", (handler) => aoBridge.app.onNextTabShortcut(handler), when(() => tabShortcuts.current.cycle(1))),
-			onDedicatedShortcut("close-shell-terminal", (handler) => aoBridge.app.onCloseShellTerminalShortcut(handler), when(() => tabShortcuts.current.close())),
 		];
 		return () => {
 			for (const dispose of disposers) dispose();
 		};
 	}, [tabShortcutsLive]);
+	useEffect(() => {
+		if (!closeShortcutLive) return;
+		return onDedicatedShortcut("close-shell-terminal", (handler) => aoBridge.app.onCloseShellTerminalShortcut(handler), () => {
+			if (!isSettingsPageOpen() && !useUiStore.getState().archiveModal && closeShortcutTargetsInspector()) {
+				tabShortcuts.current.close();
+			}
+		});
+	}, [closeShortcutLive]);
 	useSessionShortcut("reopen-closed-tab", () => {
 		if (tabShortcutsTargetInspector()) tabShortcuts.current.reopen();
 	}, tabShortcutsLive);
@@ -710,14 +721,15 @@ export const SessionInspector = memo(function SessionInspector({
 	const wasVisibleRef = useRef(isInspectorVisible);
 	useEffect(() => {
 		if (wasVisibleRef.current && !isInspectorVisible) leaveInspectorShortcutScope();
+		else notifyInspectorShortcutScope();
 		wasVisibleRef.current = isInspectorVisible;
 	}, [isInspectorVisible]);
-	// Working in the sidebar, Close tab is ours to handle (every tab can close).
+	// Working in the sidebar (or when the centre pane has no closable tab), Close tab is ours to handle.
 	useEffect(() => {
-		if (!tabShortcutsLive || !inspectorScoped) return;
+		if (!closeShortcutLive || !closeInspectorScoped) return;
 		aoBridge.app.setCloseShellTerminalShortcutEnabled(true);
 		return () => aoBridge.app.setCloseShellTerminalShortcutEnabled(false);
-	}, [inspectorScoped, tabShortcutsLive]);
+	}, [closeInspectorScoped, closeShortcutLive]);
 	const totalModularTabs = modularSidebar ? tabs.length : 0;
 	const {
 		scrollRef: modularTabScrollRef,

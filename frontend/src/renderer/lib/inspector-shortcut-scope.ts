@@ -15,13 +15,18 @@ const INSPECTOR_SELECTOR = '[data-testid="panel-inspector"]';
 const OPEN_INSPECTOR_SELECTOR = '[data-testid="panel-inspector"]:not([data-state="collapsed"])';
 
 let inInspector = false;
+let centerHasClosableTab = false;
 let tracking = false;
 const listeners = new Set<() => void>();
+
+function notify(): void {
+	for (const listener of listeners) listener();
+}
 
 function set(next: boolean): void {
 	if (next === inInspector) return;
 	inInspector = next;
-	for (const listener of listeners) listener();
+	notify();
 }
 
 /** A menu draws outside the strip it opened from, so a click in one changes nothing. */
@@ -40,10 +45,23 @@ function track(): void {
 	document.addEventListener("focusin", note, true);
 }
 
+function inspectorOpenInDom(): boolean {
+	return document.querySelector(OPEN_INSPECTOR_SELECTOR) !== null;
+}
+
 /** Whether the tab shortcuts should act on the right sidebar's tabs now. */
 export function tabShortcutsTargetInspector(): boolean {
 	track();
-	return inInspector && modularSidebarEnabled(useUiStore.getState()) && document.querySelector(OPEN_INSPECTOR_SELECTOR) !== null;
+	return inInspector && modularSidebarEnabled(useUiStore.getState()) && inspectorOpenInDom();
+}
+
+/**
+ * Whether Close tab (Cmd/Ctrl+W) should close the right sidebar (or its active
+ * modular tab) instead of a centre pane tab.
+ */
+export function closeShortcutTargetsInspector(): boolean {
+	track();
+	return inspectorOpenInDom() && (inInspector || !centerHasClosableTab);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -60,6 +78,23 @@ function subscribe(listener: () => void): () => void {
 /** `tabShortcutsTargetInspector`, re-rendering when it changes. */
 export function useTabShortcutsTargetInspector(): boolean {
 	return useSyncExternalStore(subscribe, tabShortcutsTargetInspector, () => false);
+}
+
+/** `closeShortcutTargetsInspector`, re-rendering when it changes. */
+export function useCloseShortcutTargetsInspector(): boolean {
+	return useSyncExternalStore(subscribe, closeShortcutTargetsInspector, () => false);
+}
+
+/** Reports whether the centre pane currently has a closable tab or split pane. */
+export function setCenterPaneClosableTab(hasClosable: boolean): void {
+	if (hasClosable === centerHasClosableTab) return;
+	centerHasClosableTab = hasClosable;
+	notify();
+}
+
+/** Re-evaluates subscribers after the inspector rail's DOM state commits. */
+export function notifyInspectorShortcutScope(): void {
+	notify();
 }
 
 /** Hands the tab shortcuts back to the centre pane, as when the sidebar closes. */

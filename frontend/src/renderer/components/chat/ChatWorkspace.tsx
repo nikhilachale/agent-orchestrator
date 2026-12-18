@@ -21,7 +21,7 @@ import { cloudAttachmentReference } from "../../lib/cloud-attachments";
 import { cloudChatStartingInPlace } from "../../lib/cloud-lifecycle";
 import { notifyComposerSent } from "../../lib/guided-tour-signals";
 import { isSettingsPageOpen, onDedicatedShortcut } from "../../hooks/useAppShortcut";
-import { tabShortcutsTargetInspector, useTabShortcutsTargetInspector } from "../../lib/inspector-shortcut-scope";
+import { closeShortcutTargetsInspector, setCenterPaneClosableTab, tabShortcutsTargetInspector, useCloseShortcutTargetsInspector } from "../../lib/inspector-shortcut-scope";
 import { agentAccountProviderFor, fetchSessionAgentAccounts } from "../../hooks/useAgentAccounts";
 import { useLatestCallback, useStableSet } from "../../hooks/useStable";
 import { useEdgeFadeRef } from "../../hooks/useEdgeFade";
@@ -2034,11 +2034,17 @@ function ChatWorkspaceContent({
 		[selectAdjacentTab],
 	);
 
+	const canCloseCenterTab = Boolean(closeFocusedSplitPane) || Boolean(activeWorkspaceTab?.onClose) || Boolean(shellTarget && onCloseShellTerminal);
+	useEffect(() => {
+		if (hideHeader) return;
+		setCenterPaneClosableTab(canCloseCenterTab);
+		return () => setCenterPaneClosableTab(false);
+	}, [canCloseCenterTab, hideHeader]);
+
 	useEffect(
 		() =>
 			!hideHeader ? onDedicatedShortcut("close-shell-terminal", (handler) => aoBridge.app.onCloseShellTerminalShortcut(handler), () => {
-				// Working in the right sidebar, the shortcut closes its tab instead.
-				if (tabShortcutsTargetInspector()) return;
+				if (closeShortcutTargetsInspector()) return;
 				if (closeFocusedSplitPane) closeFocusedSplitPane();
 				else if (activeWorkspaceTab?.onClose) activeWorkspaceTab.onClose();
 				else if (shellTarget) onCloseShellTerminal?.(shellTarget.handleId);
@@ -2060,15 +2066,12 @@ function ChatWorkspaceContent({
 		};
 	}, [hideHeader, selectAdjacentTab]);
 
-	const inspectorScoped = useTabShortcutsTargetInspector();
+	const closeInspectorScoped = useCloseShortcutTargetsInspector();
 	useEffect(() => {
-		// The right sidebar decides while the person works in it.
-		if (hideHeader || inspectorScoped) return;
-		aoBridge.app.setCloseShellTerminalShortcutEnabled(
-			Boolean(closeFocusedSplitPane) || Boolean(activeWorkspaceTab?.onClose) || Boolean(shellTarget && onCloseShellTerminal),
-		);
+		if (hideHeader || closeInspectorScoped) return;
+		aoBridge.app.setCloseShellTerminalShortcutEnabled(canCloseCenterTab);
 		return () => aoBridge.app.setCloseShellTerminalShortcutEnabled(false);
-	}, [activeWorkspaceTab, closeFocusedSplitPane, hideHeader, inspectorScoped, onCloseShellTerminal, shellTarget]);
+	}, [canCloseCenterTab, closeInspectorScoped, hideHeader]);
 
 	// Keep the rollback affordance mounted while a new turn runs; disable it until
 	// the daemon can safely accept it so the action row never shifts.

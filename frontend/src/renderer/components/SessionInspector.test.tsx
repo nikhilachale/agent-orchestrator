@@ -32,7 +32,7 @@ import { workspaceQueryKey } from "../hooks/useWorkspaceQuery";
 import { agentReadiness } from "../test/agent-readiness-fixtures";
 import { useUiStore } from "../stores/ui-store";
 import { runAppShortcut } from "../hooks/useAppShortcut";
-import { leaveInspectorShortcutScope } from "../lib/inspector-shortcut-scope";
+import { leaveInspectorShortcutScope, setCenterPaneClosableTab } from "../lib/inspector-shortcut-scope";
 import { useSessionGitActionStore } from "../stores/session-git-action-store";
 import { resetReviewSentStore } from "../stores/review-sent-store";
 import { sessionInterfaceTransitionStatus } from "../test/interface-transition-fixtures";
@@ -8672,6 +8672,34 @@ describe("SessionInspector modular sidebar", () => {
     act(() => runAppShortcut({ id: "close-shell-terminal" }));
     expect(selected()).toBe("Files");
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual(["Summary", "Files"]);
+  });
+
+  it("closes the standard inspector on Cmd/Ctrl+W unless a closable centre tab has focus", async () => {
+    const key = sessionUiKey("sess-1");
+    useUiStore.setState({ developerMode: false, modularSidebar: false });
+    useUiStore.getState().setInspectorOpen(key, true);
+    leaveInspectorShortcutScope();
+    setCenterPaneClosableTab(false);
+
+    renderWithQuery(
+      <div data-testid="panel-inspector">
+        <SessionInspector isInspectorVisible session={session([], { outputType: "pr" })} view="browser" />
+      </div>,
+    );
+
+    setCenterPaneClosableTab(true);
+    act(() => runAppShortcut({ id: "close-shell-terminal" }));
+    expect(useUiStore.getState().inspectorSessions[key]?.isOpen).toBe(true);
+
+    await userEvent.click(screen.getByRole("tab", { name: "Summary" }));
+    act(() => runAppShortcut({ id: "close-shell-terminal" }));
+    expect(useUiStore.getState().inspectorSessions[key]?.isOpen).toBe(false);
+
+    useUiStore.getState().setInspectorOpen(key, true);
+    leaveInspectorShortcutScope();
+    setCenterPaneClosableTab(false);
+    act(() => runAppShortcut({ id: "close-shell-terminal" }));
+    expect(useUiStore.getState().inspectorSessions[key]?.isOpen).toBe(false);
   });
 
   it("lists Computer use in the + menu with its new-step dot, so a closed tab can come back", async () => {

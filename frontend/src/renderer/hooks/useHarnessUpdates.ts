@@ -48,7 +48,7 @@ export function installJobsQueryOptions(hostId?: string) {
 		queryKey: installJobsQueryKeyForHost(hostId),
 		queryFn: () => fetchInstallJobs(hostId),
 		retry: false,
-		refetchInterval: (query) => query.state.data?.some(isActiveInstallJob) ? INSTALL_JOB_POLL_MS : INSTALL_JOB_IDLE_POLL_MS,
+		refetchInterval: (query) => query.state.data?.some(isActiveInstallJob) ? INSTALL_JOB_POLL_MS : false,
 	});
 }
 

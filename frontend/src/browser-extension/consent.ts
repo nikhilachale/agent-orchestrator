@@ -23,8 +23,12 @@ type Pending = {
 	windowId?: number;
 };
 
+/** A call to ask still reading storage; revoke marks it so it opens no prompt. */
+type Asking = { sessionId: string; stopped: boolean };
+
 export class ConsentManager {
 	private readonly pending = new Map<string, Pending>();
+	private readonly asking = new Set<Asking>();
 
 	constructor(
 		private readonly chrome: ChromeApi,
@@ -73,23 +77,34 @@ export class ConsentManager {
 			signal.addEventListener("abort", onAbort, { once: true });
 		});
 		try {
-			return await Promise.race([this.ask(sessionId), aborted]);
+			return await Promise.race([this.ask(sessionId, signal), aborted]);
 		} finally {
 			signal.removeEventListener("abort", onAbort);
 		}
 	}
 
-	private async ask(sessionId: string): Promise<Approval> {
-		const approvals = await this.approvals();
-		const approval = approvals[sessionId] ?? approvals[ALL_SESSIONS];
-		if (approval) return approval;
-		const denials = await this.denials();
-		const deniedUntil = denials[sessionId];
-		if (deniedUntil && deniedUntil > this.now()) {
-			throw new BridgeError("BROWSER_CHROME_CONSENT_DENIED", "The user denied this Orchestrator-managed session access to Chrome; ask them to allow it from the Orchestrator Browser Bridge menu");
+	private async ask(sessionId: string, signal?: AbortSignal): Promise<Approval> {
+		// The storage reads below can outlast a cancel or a revoke that found
+		// no prompt to reject; either must stop this call before it opens one.
+		const asking: Asking = { sessionId, stopped: false };
+		this.asking.add(asking);
+		try {
+			const approvals = await this.approvals();
+			const approval = approvals[sessionId] ?? approvals[ALL_SESSIONS];
+			if (approval) return approval;
+			const denials = await this.denials();
+			const deniedUntil = denials[sessionId];
+			if (deniedUntil && deniedUntil > this.now()) {
+				throw new BridgeError("BROWSER_CHROME_CONSENT_DENIED", "The user denied this Orchestrator-managed session access to Chrome; ask them to allow it from the Orchestrator Browser Bridge menu");
+			}
+			// A live waiter's prompt is shared even by a caller that just stopped.
+			const existing = this.pending.get(sessionId);
+			if (existing) return existing.promise;
+			if (signal?.aborted) throw canceled();
+			if (asking.stopped) throw stopped();
+		} finally {
+			this.asking.delete(asking);
 		}
-		const existing = this.pending.get(sessionId);
-		if (existing) return existing.promise;
 		let resolve!: (approval: Approval) => void;
 		let reject!: (error: Error) => void;
 		const promise = new Promise<Approval>((res, rej) => {
@@ -158,14 +173,23 @@ export class ConsentManager {
 	 * ends it, or that session would stay allowed.
 	 */
 	async revoke(sessionId?: string, includeAllSessions = false): Promise<void> {
+		this.stopAsking(sessionId);
 		const approvals = sessionId ? await this.approvals() : {};
 		if (sessionId) delete approvals[sessionId];
 		if (includeAllSessions) delete approvals[ALL_SESSIONS];
 		await this.chrome.storage.local.set({ [APPROVALS_KEY]: approvals });
+		this.stopAsking(sessionId);
 		for (const [id, pending] of this.pending) {
 			if (sessionId && id !== sessionId) continue;
 			this.pending.delete(id);
-			pending.reject(new BridgeError("BROWSER_CHROME_STOPPED", "The user stopped Orchestrator agents in Chrome"));
+			pending.reject(stopped());
+		}
+	}
+
+	/** Mark the calls still reading consent for this session (or all) stopped. */
+	private stopAsking(sessionId?: string): void {
+		for (const asking of this.asking) {
+			if (!sessionId || asking.sessionId === sessionId) asking.stopped = true;
 		}
 	}
 
@@ -173,6 +197,10 @@ export class ConsentManager {
 		const stored = await this.chrome.storage.local.get(DENIALS_KEY);
 		return isRecord(stored[DENIALS_KEY]) ? (stored[DENIALS_KEY] as Record<string, number>) : {};
 	}
+}
+
+function stopped(): BridgeError {
+	return new BridgeError("BROWSER_CHROME_STOPPED", "The user stopped Orchestrator agents in Chrome");
 }
 
 function canceled(): BridgeError {

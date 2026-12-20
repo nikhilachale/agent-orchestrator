@@ -150,6 +150,33 @@ describe("ConsentManager cancellation", () => {
 		await expect(other).resolves.toMatchObject({ trusted: false });
 	});
 
+	it("opens no prompt when the cancel lands while consent is still being read", async () => {
+		const fake = fakeChrome();
+		const consent = new ConsentManager(fake.chrome);
+		consent.start();
+		const controller = new AbortController();
+		const cancelled = expect(consent.ensure("s1", controller.signal)).rejects.toMatchObject({ code: "BROWSER_COMMAND_CANCELED" });
+		controller.abort();
+		await consent.revoke("s1");
+		await cancelled;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(fake.created).toHaveLength(0);
+	});
+
+	it("opens no prompt for a session revoked while its consent is still being read", async () => {
+		const fake = fakeChrome();
+		const consent = new ConsentManager(fake.chrome);
+		consent.start();
+		const waiting = expect(consent.ensure("s1")).rejects.toMatchObject({ code: "BROWSER_CHROME_STOPPED" });
+		const other = consent.ensure("s2");
+		await consent.revoke("s1");
+		await waiting;
+		await waitForPrompt(fake.created, 1);
+		expect(fake.created[0]).toContain("session=s2");
+		await consent.revoke();
+		await expect(other).rejects.toMatchObject({ code: "BROWSER_CHROME_STOPPED" });
+	});
+
 	it("refuses at once when the command was already cancelled", async () => {
 		const fake = fakeChrome();
 		const consent = new ConsentManager(fake.chrome);

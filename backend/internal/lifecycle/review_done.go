@@ -145,7 +145,7 @@ func (m *Manager) DeliverReviewDoneNotices(ctx context.Context, id domain.Sessio
 		if err != nil {
 			return err
 		}
-		if !latestOK || !latest.AutoInjectReview {
+		if !latestOK || (!latest.AutoInjectReview && !run.NoInject) {
 			if _, err := store.ClearReviewRunNotice(ctx, run.ID); err != nil {
 				return err
 			}
@@ -250,8 +250,10 @@ func (m *Manager) reviewNoticeRetryDue(run domain.ReviewRun) bool {
 	return !m.clock().Before(run.WorkerNoticeAttemptedAt.Add(delay))
 }
 
-// SweepReviewDoneNotices retries every worker's pending notices once.
+// SweepReviewDoneNotices retries every worker's pending notices once, and
+// re-runs the PRs whose comment-only review waited for a review pass.
 func (m *Manager) SweepReviewDoneNotices(ctx context.Context) {
+	defer m.RelayHeldFeedback(ctx)
 	store, ok := m.store.(reviewNoticeStore)
 	if !ok {
 		return
@@ -426,7 +428,15 @@ func (m *Manager) reviewDoneMessage(ctx context.Context, run domain.ReviewRun) (
 		}
 	}
 	msg += fmt.Sprintf("\nInline comments observed: %d", count)
-	if run.Verdict == domain.VerdictChangesRequested {
+	switch {
+	case run.NoInject:
+		// A --no-inject pass never reaches the worker (#6810); its requester,
+		// such as an orchestrator, must not expect the worker to act on it.
+		if run.Verdict == domain.VerdictChangesRequested {
+			msg += "\nCheck the posted review for findings."
+		}
+		msg += "\nThis was a --no-inject review: its feedback was not delivered to the PR worker."
+	case run.Verdict == domain.VerdictChangesRequested:
 		msg += "\nCheck the posted review for findings. Inline feedback is forwarded separately to the PR worker."
 	}
 	return msg, true, nil
@@ -494,8 +504,12 @@ func reviewDoneVerdict(run domain.ReviewRun) string {
 
 // clearDisabledReviewNotice drops run's pending notice when its review or the
 // reviewed session no longer auto-injects review feedback, and reports whether
-// it did.
+// it did. A --no-inject pass keeps its notice: only a requester other than the
+// reviewed session has one, and it says the feedback was not delivered.
 func (m *Manager) clearDisabledReviewNotice(ctx context.Context, store reviewNoticeStore, run domain.ReviewRun) (bool, error) {
+	if run.NoInject {
+		return false, nil
+	}
 	disabled := run.Status == domain.ReviewRunCompleted && !run.AutoInjectReview
 	if !disabled {
 		reviewed, found, err := m.store.GetSession(ctx, run.SessionID)

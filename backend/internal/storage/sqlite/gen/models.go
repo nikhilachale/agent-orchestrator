@@ -259,6 +259,21 @@ type AwakeState struct {
 	Document string
 }
 
+type BotMention struct {
+	OriginSessionID domain.SessionID
+	OriginProjectID domain.ProjectID
+	ClientMessageID string
+	OriginName      string
+	TargetProjectID domain.ProjectID
+	TargetSessionID domain.SessionID
+	TargetName      string
+	State           domain.BotMentionState
+	NeedsInputTold  int64
+	Reply           string
+	ReplyShared     int64
+	CreatedAt       time.Time
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
@@ -603,6 +618,12 @@ type OrchestratorFollowUp struct {
 	Outcome            string
 }
 
+type OrchestratorPromptLaunch struct {
+	SessionID            string
+	ControllerGeneration string
+	PromptKey            string
+}
+
 type OrchestratorRoutineRun struct {
 	RoutineID       string
 	ProjectID       string
@@ -659,6 +680,7 @@ type PR struct {
 	ProviderID               string
 	AuthorAvatarURL          string
 	ReviewPartial            bool
+	ReviewOnly               bool
 	HeadFromFork             bool
 	HeadIsDefaultBranch      bool
 	MergeQueueRequired       bool
@@ -837,6 +859,7 @@ type ReviewRun struct {
 	WorkerNoticeAttempts    int64
 	WorkerNoticeError       string
 	WorkerNoticeAttemptedAt sql.NullTime
+	NoInject                bool
 	FailureReason           domain.ReviewFailureReason
 	CancelledBy             domain.ReviewCancelledBy
 	LaunchID                string
@@ -944,6 +967,7 @@ type Session struct {
 	IdentityRevisionTold             int64
 	EngagedAt                        sql.NullTime
 	StartedByUser                    int64
+	CloudOrigin                      string
 }
 
 type SessionAgentAccount struct {

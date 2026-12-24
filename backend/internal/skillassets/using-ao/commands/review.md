@@ -9,7 +9,8 @@ the review commands default to the calling session (`AO_SESSION_ID`), so
 the implementation worker's session id.
 
 For a requested review of someone else's PR, spawn a normal worker for that
-review alone with `ao spawn --claim-pr <pr-ref> --no-takeover --review`.
+PR with `ao spawn --claim-pr <pr-ref> --no-takeover --review`.
+Route authorized follow-ups to the same worker. A request to run the app leaves PR automation unchanged.
 A review claim is a normal claim made with the session's automatic CI and
 review-comment fixing and native auto-review turned off first, so Orchestrator
 never sends it the PR's CI failures, merge conflicts, or review comments, and
@@ -37,6 +38,21 @@ ready, its head becomes eligible on a later sweep once the worker meets the idle
 gate. Explicit review triggers can still review drafts.
 
 ## Subcommands
+
+### ao review auto-inject
+
+Set whether new review feedback is delivered to an existing worker session:
+
+```bash
+ao review auto-inject [worker-session-id] --off
+ao review auto-inject [worker-session-id] --on
+```
+
+Omit the session id inside a worker to change that worker's setting. Choose
+exactly one of `--on` and `--off`. This leaves CI fixing and native auto-review
+unchanged. Read the setting with `ao session get <id> --json`
+(`session.autoInjectReview`). Review runs in `ao review ls --json` also expose
+`noInject` and `autoInjectReview`.
 
 ---
 
@@ -152,7 +168,7 @@ ao review trigger [worker-session-id] [flags]
 | `--model string` | Reviewer model for this pass only | As above |
 | `--effort string` | Reviewer reasoning effort for this pass only | As above |
 | `--rerun` | Review a head that already has a review again, or add a reviewer with a different agent alongside one that is still running | - |
-| `--no-inject` | Leave the session's review auto-inject setting unchanged | Auto-inject is turned on |
+| `--no-inject` | Leave the session's review auto-inject setting unchanged and never deliver this pass's review to the session. A PR that `--pr` attaches for it is review-only: the session gets no CI, review, or merge-conflict nudges for it | Auto-inject is turned on |
 
 Orchestrator fetches the session's PRs fresh from the provider before deciding what is
 due, so the pass covers the commit really on the PR. Right after opening a PR,

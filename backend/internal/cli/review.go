@@ -50,6 +50,9 @@ type reviewRun struct {
 	WorkerNoticeAttemptedAt *time.Time `json:"workerNoticeAttemptedAt,omitempty"`
 	FailureReason           string     `json:"failureReason,omitempty"`
 	CancelledBy             string     `json:"cancelledBy,omitempty"`
+
+	NoInject         bool `json:"noInject"`
+	AutoInjectReview bool `json:"autoInjectReview"`
 }
 
 type reviewState struct {
@@ -87,6 +90,7 @@ type triggerReviewRequest struct {
 	RejectReviewedHead bool               `json:"rejectReviewedHead,omitempty"`
 	Rerun              bool               `json:"rerun,omitempty"`
 	EnableAutoInject   bool               `json:"enableAutoInject,omitempty"`
+	NoInject           bool               `json:"noInject,omitempty"`
 }
 
 // reviewAgentConfig mirrors the model/effort subset of domain.AgentConfig a
@@ -171,11 +175,41 @@ func newReviewCommand(ctx *commandContext) *cobra.Command {
 		Short: "Manage Orchestrator code reviews of a worker's PR",
 	}
 	cmd.AddCommand(newReviewListCommand(ctx))
+	cmd.AddCommand(newReviewAutoInjectCommand(ctx))
 	cmd.AddCommand(newReviewSubmitCommand(ctx))
 	cmd.AddCommand(newReviewPostGitHubCommand(ctx))
 	cmd.AddCommand(newReviewCancelCommand(ctx))
 	cmd.AddCommand(newReviewTriggerCommand(ctx))
 	return cmd
+}
+
+func newReviewAutoInjectCommand(ctx *commandContext) *cobra.Command {
+	var on, off bool
+	cmd := &cobra.Command{
+		Use:   "auto-inject [worker-session-id]",
+		Short: "Turn review feedback delivery on or off for a session",
+		Args:  atMostOneArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if on == off {
+				return usageError{errors.New("usage: choose --on or --off")}
+			}
+			session := reviewTargetSession(args, "")
+			if session == "" {
+				return usageError{errors.New("usage: worker session id is required outside an Orchestrator-managed session")}
+			}
+			if err := ctx.setSessionSwitches(cmd.Context(), session, nil, &on, nil); err != nil {
+				return err
+			}
+			state := "off"
+			if on {
+				state = "on"
+			}
+			return ctx.printResult(cmd.OutOrStdout(), map[string]any{"sessionId": session, "autoInjectReview": on}, fmt.Sprintf("review auto-inject %s for %s", state, session))
+		},
+	}
+	cmd.Flags().BoolVar(&on, "on", false, "Deliver review feedback to the session")
+	cmd.Flags().BoolVar(&off, "off", false, "Stop delivery of new review feedback to the session")
+	return markJSON(cmd)
 }
 
 // OpenCode's shell policy can match a fixed command but cannot validate an
@@ -190,6 +224,9 @@ func newReviewPostGitHubCommand(ctx *commandContext) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := ctx.refuseReviewerHost("post GitHub review"); err != nil {
+				return err
+			}
 			var request struct {
 				Endpoint string          `json:"endpoint"`
 				RunID    string          `json:"runId"`
@@ -207,9 +244,10 @@ func newReviewPostGitHubCommand(ctx *commandContext) *cobra.Command {
 			}
 			// OpenCode V2 task prompts still use the endpoint-only form.
 			// Even an empty explicit flag opts in to the run guard, so Codex
-			// cannot fall back when a shell strips all reviewer environment.
+			// and Agy cannot fall back when a shell strips all reviewer environment.
 			explicit := cmd.Flags().Changed("session")
-			if explicit || request.RunID != "" || os.Getenv("AO_REVIEW_HARNESS") == string(domain.ReviewerCodex) {
+			harness := os.Getenv("AO_REVIEW_HARNESS")
+			if explicit || request.RunID != "" || harness == string(domain.ReviewerCodex) || harness == string(domain.ReviewerAgy) {
 				worker := strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID"))
 				if explicit {
 					requested := strings.TrimSpace(session)
@@ -224,14 +262,41 @@ func newReviewPostGitHubCommand(ctx *commandContext) *cobra.Command {
 					return fmt.Errorf("check review run before posting: %w", err)
 				}
 			}
+			review, err := markReviewBody(fields, request.RunID)
+			if err != nil {
+				return fmt.Errorf("read GitHub review: %w", err)
+			}
 			post := aoprocess.CommandContext(cmd.Context(), "gh", "api", "--method", "POST", request.Endpoint, "--input", "-", "--jq", ".id")
-			post.Stdin = bytes.NewReader(request.Review)
+			post.Stdin = bytes.NewReader(review)
 			post.Stdout, post.Stderr = cmd.OutOrStdout(), cmd.ErrOrStderr()
 			return post.Run()
 		},
 	}
 	cmd.Flags().StringVar(&session, "session", "", "Worker session ID for the review run")
 	return cmd
+}
+
+// markReviewBody appends AO's reviewer marker to the review body, so the
+// worker's feedback relay can tell this review from a person's.
+func markReviewBody(fields map[string]json.RawMessage, runID string) ([]byte, error) {
+	var body string
+	if raw, ok := fields["body"]; ok {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return nil, err
+		}
+	}
+	if !domain.HasReviewRunMarker(body) {
+		if body != "" {
+			body += "\n\n"
+		}
+		body += domain.ReviewRunMarker(runID)
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	fields["body"] = encoded
+	return json.Marshal(fields)
 }
 
 // checkReviewPostRun rejects work left in a persistent reviewer's chat after
@@ -243,7 +308,7 @@ func (c *commandContext) checkReviewPostRun(ctx context.Context, worker, runID, 
 	var res struct {
 		Runs []reviewRun `json:"runs"`
 	}
-	if err := c.getJSON(ctx, "sessions/"+url.PathEscape(worker)+"/reviews", &res); err != nil {
+	if err := c.getReviewJSON(ctx, "sessions/"+url.PathEscape(worker)+"/reviews", &res); err != nil {
 		return err
 	}
 	for _, run := range res.Runs {
@@ -319,13 +384,30 @@ func newReviewSubmitCommand(ctx *commandContext) *cobra.Command {
 	return markJSON(cmd)
 }
 
+// refuseReviewerHost rejects --host from a reviewer process. Its worker
+// binding (AO_REVIEW_WORKER_SESSION_ID) names a session on this machine, and
+// reviewer permission rules match commands by prefix, so an appended --host
+// could otherwise post to or record on a same-named worker on another host.
+func (c *commandContext) refuseReviewerHost(action string) error {
+	if strings.TrimSpace(c.host) == "" || strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID")) == "" {
+		return nil
+	}
+	return exitError{code: exitRefused, err: errors.New(action + ": --host is refused for a reviewer bound to a local worker")}
+}
+
 func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts reviewSubmitOptions) error {
+	if err := c.refuseReviewerHost("submit review"); err != nil {
+		return err
+	}
 	session := strings.TrimSpace(opts.session)
 	if len(args) == 1 {
 		session = strings.TrimSpace(args[0])
 	}
 	if session == "" {
 		return usageError{errors.New("usage: worker session id is required (positional or --session)")}
+	}
+	if reviewerWorker := strings.TrimSpace(os.Getenv("AO_REVIEW_WORKER_SESSION_ID")); reviewerWorker != "" && session != reviewerWorker {
+		return errors.New("submit review: target worker does not match the reviewer worker")
 	}
 	if strings.TrimSpace(opts.reviews) != "" {
 		return c.submitReviewBatch(cmd, session, opts)
@@ -420,17 +502,36 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 	return c.printResult(cmd.OutOrStdout(), res, fmt.Sprintf("recorded %d review(s) for %s", count, session))
 }
 
+// getReviewJSON retries transport-level daemon unavailability while checking
+// active review run state so a brief daemon restart does not abort GitHub
+// posting or discard the reviewer's verdict.
+func (c *commandContext) getReviewJSON(ctx context.Context, path string, out any) error {
+	return c.retryReviewDaemon(ctx, func(attemptCtx context.Context) error {
+		return c.getJSON(attemptCtx, path, out)
+	}, func(lastErr error) error {
+		return fmt.Errorf("%w; Orchestrator remained temporarily unavailable after retrying for %s", lastErr, reviewSubmitRetryWindow)
+	})
+}
+
 // postReviewJSON retries only transport-level daemon unavailability. The
 // service accepts an identical completed result idempotently, so replay is safe
 // even when a connection drops after the daemon committed the first request.
 // Validation/API errors still return immediately and are never retried.
 func (c *commandContext) postReviewJSON(ctx context.Context, path string, body submitReviewRequest, out *reviewRunResponse) error {
+	return c.retryReviewDaemon(ctx, func(attemptCtx context.Context) error {
+		return c.postJSON(attemptCtx, path, body, out)
+	}, func(lastErr error) error {
+		return fmt.Errorf("%w; could not confirm the review result after retrying for %s. It may already be recorded; retry with the same review results", lastErr, reviewSubmitRetryWindow)
+	})
+}
+
+func (c *commandContext) retryReviewDaemon(ctx context.Context, call func(context.Context) error, onTimeout func(error) error) error {
 	retryCtx, cancel := context.WithTimeout(ctx, reviewSubmitRetryWindow)
 	defer cancel()
 
 	var lastErr error
 	for {
-		err := c.postJSON(retryCtx, path, body, out)
+		err := call(retryCtx)
 		if err == nil {
 			return nil
 		}
@@ -442,7 +543,7 @@ func (c *commandContext) postReviewJSON(ctx context.Context, path string, body s
 		}
 		lastErr = err
 		if retryCtx.Err() != nil {
-			return fmt.Errorf("%w; could not confirm the review result after retrying for %s. It may already be recorded; retry with the same review results", lastErr, reviewSubmitRetryWindow)
+			return onTimeout(lastErr)
 		}
 
 		// Deps.Sleep keeps this loop deterministic in unit tests. The short
@@ -452,7 +553,7 @@ func (c *commandContext) postReviewJSON(ctx context.Context, path string, body s
 			return ctx.Err()
 		}
 		if retryCtx.Err() != nil {
-			return fmt.Errorf("%w; could not confirm the review result after retrying for %s. It may already be recorded; retry with the same review results", lastErr, reviewSubmitRetryWindow)
+			return onTimeout(lastErr)
 		}
 	}
 }
@@ -496,8 +597,10 @@ again: the command fails and says why. Pass --rerun to review the same commit
 again, or to add a different --agent alongside one that is still running.
 
 The worker session's review auto-inject is turned on so the reviewer's inline
-review comments are delivered to the worker; pass --no-inject to leave that
-setting unchanged. Orchestrator's review is internal: an approval is not a
+review comments are delivered to the worker. Pass --no-inject to leave that
+setting unchanged and never deliver this pass's review to the session; a PR
+that --pr attaches for a --no-inject pass is review-only, so the session gets
+no CI, review, or merge-conflict nudges for it. Orchestrator's review is internal: an approval is not a
 GitHub approval and does not authorize merging.`,
 		Args: atMostOneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -517,7 +620,7 @@ GitHub approval and does not authorize merging.`,
 	f.StringVar(&opts.model, "model", "", "Reviewer model for this pass only")
 	f.StringVar(&opts.effort, "effort", "", "Reviewer reasoning effort for this pass only")
 	f.BoolVar(&opts.rerun, "rerun", false, "Review heads that already have a review again, or add another reviewer alongside a running one")
-	f.BoolVar(&opts.noInject, "no-inject", false, "Leave the session's review auto-inject setting unchanged")
+	f.BoolVar(&opts.noInject, "no-inject", false, "Never deliver this pass's review to the session, and leave its review auto-inject setting unchanged; a PR attached by --pr is review-only")
 	ctx.bindJSON(cmd, &opts.json)
 	return cmd
 }
@@ -536,6 +639,7 @@ func (c *commandContext) triggerReview(cmd *cobra.Command, args []string, opts r
 		RejectReviewedHead: !opts.rerun,
 		Rerun:              opts.rerun,
 		EnableAutoInject:   !opts.noInject,
+		NoInject:           opts.noInject,
 	}
 	if model, effort := strings.TrimSpace(opts.model), strings.TrimSpace(opts.effort); model != "" || effort != "" {
 		req.AgentConfig = &reviewAgentConfig{Model: model, Effort: effort}
@@ -574,7 +678,7 @@ func (c *commandContext) triggerReview(cmd *cobra.Command, args []string, opts r
 		_, err := fmt.Fprintf(out, "turned on review auto-inject for %s; the reviewer's comments will be delivered to the session, and `ao review ls` shows the verdict\n", session)
 		return err
 	case opts.noInject:
-		_, err := fmt.Fprintf(out, "left review auto-inject unchanged for %s; check results with `ao review ls %s`\n", session, session)
+		_, err := fmt.Fprintf(out, "left review auto-inject unchanged for %s; this review will not be delivered to the session; check results with `ao review ls %s`\n", session, session)
 		return err
 	}
 	return nil

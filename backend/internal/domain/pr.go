@@ -122,6 +122,11 @@ type PullRequest struct {
 	// provider's thread-window cap, so stored thread rows are a partial view.
 	ReviewPartial bool
 	AutoInjectCI  bool
+	// ReviewOnly marks a PR attached only so a --no-inject review could run on
+	// it. The session that started the review does not own it, so it receives
+	// no CI, review, or merge-conflict nudges and the PR does not count toward
+	// the session's completion (#6810). Only SetPRReviewOnly writes it.
+	ReviewOnly bool
 
 	// Details is the PR's description, labels, requested reviewers and commits
 	// from the latest observation. It is a write carrier: nil means the
@@ -195,12 +200,16 @@ const MaxPullRequestCommentBodyBytes = 8 * 1024
 // PullRequestConversationComment is one top-level (non-review) comment on a
 // pull request's conversation.
 type PullRequestConversationComment struct {
-	ID        string    `json:"id"`
-	Author    string    `json:"author"`
-	IsBot     bool      `json:"isBot,omitempty"`
-	Body      string    `json:"body"`
-	URL       string    `json:"url,omitempty"`
-	CreatedAt time.Time `json:"createdAt,omitempty"`
+	ID     string `json:"id"`
+	Author string `json:"author"`
+	IsBot  bool   `json:"isBot,omitempty"`
+	Body   string `json:"body"`
+	// BodyTruncated is set when Body was cut to MaxPullRequestCommentBodyBytes;
+	// BodyHash then identifies the whole body, so an edit past the cut counts.
+	BodyTruncated bool      `json:"bodyTruncated,omitempty"`
+	BodyHash      string    `json:"bodyHash,omitempty"`
+	URL           string    `json:"url,omitempty"`
+	CreatedAt     time.Time `json:"createdAt,omitempty"`
 }
 
 // PullRequestDetails is the slow-changing, view-only part of a pull request.

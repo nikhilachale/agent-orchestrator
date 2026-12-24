@@ -236,6 +236,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao media":                                  {},
 	"ao render":                                 {},
 	"ao review":                                 {},
+	"ao review auto-inject":                     {},
 	"ao review cancel":                          {},
 	"ao review ls":                              {},
 	"ao review post-github":                     {},

@@ -1,5 +1,5 @@
 import { Check, ChevronDown, Loader2, RefreshCw, Search } from "@/components/app-icons";
-import { Fragment, type ReactNode, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useUiStore } from "../../stores/ui-store";
 import { useEdgeFade } from "../../hooks/useEdgeFade";
 import { useTranslation } from "react-i18next";
@@ -30,7 +30,7 @@ const RECENT_MODELS_STORAGE_KEY = "ao.recentModels.v1";
 const ignoreEffortChange = () => {};
 
 export type ModelEffortSelection = Pick<ModelTuningControlsProps,
-	"effort" | "effortsWithoutModel" | "onEffortChange" | "onEffortReset" | "onValidityChange" | "roleLabel"
+	"effort" | "effortsWithoutModel" | "defaultEffortWithoutModel" | "onEffortChange" | "onEffortReset" | "onValidityChange" | "roleLabel"
 >;
 
 // note is a quiet line under the name, such as why a kept model is not listed.
@@ -68,6 +68,8 @@ export function AgentModelCombobox({
 	customModelEntry,
 	agentLabel,
 	onRefresh,
+	alwaysShowRefresh = false,
+	refreshedAt,
 	refreshing = false,
 	refreshError,
 	retryAt,
@@ -101,6 +103,8 @@ export function AgentModelCombobox({
 	customModelEntry?: AgentModelCatalog["customModelEntry"];
 	agentLabel?: string;
 	onRefresh?: () => void | Promise<void>;
+	alwaysShowRefresh?: boolean;
+	refreshedAt?: number;
 	refreshing?: boolean;
 	refreshError?: string;
 	retryAt?: string | null;
@@ -168,6 +172,7 @@ export function AgentModelCombobox({
 		model: explicitModel,
 		effort: tuning?.effort ?? "",
 		effortsWithoutModel: tuning?.effortsWithoutModel,
+		defaultEffortWithoutModel: tuning?.defaultEffortWithoutModel,
 		onEffortChange: tuning?.onEffortChange ?? ignoreEffortChange,
 		onEffortReset: tuning?.onEffortReset,
 		onValidityChange: tuning?.onValidityChange,
@@ -199,6 +204,7 @@ export function AgentModelCombobox({
 	const [awaitingEffort, setAwaitingEffort] = useState(false);
 	const [refreshFailed, setRefreshFailed] = useState(false);
 	const [refreshingLocal, setRefreshingLocal] = useState(false);
+	useEffect(() => setRefreshFailed(false), [refreshedAt]);
 	const [sessionRecentModels, setSessionRecentModels] = useState<Record<string, string[]>>({});
 	const recentKey = recentScope ?? "";
 	const storedRecentModels = useMemo(() => readRecentModels(recentScope), [recentScope]);
@@ -299,7 +305,7 @@ export function AgentModelCombobox({
 	};
 	const refreshBusy = refreshing || refreshingLocal;
 	const showManualRefresh = Boolean(
-		onRefresh && (concreteModels.length === 0 || (normalizedSearch !== "" && rankedModels.length === 0)),
+		onRefresh && (alwaysShowRefresh || concreteModels.length === 0 || (normalizedSearch !== "" && rankedModels.length === 0)),
 	);
 	const runRefresh = () => {
 		if (!onRefresh || refreshBusy) return;
@@ -358,7 +364,10 @@ export function AgentModelCombobox({
 						event.stopPropagation();
 						searchInputRef.current?.focus();
 						setSearch((current) => Array.from(current).slice(0, -1).join(""));
-					} else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+					} else if (
+						event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey &&
+						!(event.target instanceof HTMLElement && event.target.closest("[data-model-refresh]"))
+					) {
 						event.preventDefault();
 						event.stopPropagation();
 						searchInputRef.current?.focus();
@@ -407,6 +416,7 @@ export function AgentModelCombobox({
 						)}
 						{showManualRefresh && (
 							<DropdownMenuItem
+								data-model-refresh=""
 								className="flex size-8 shrink-0 items-center justify-center rounded-md text-settings-muted hover:bg-settings-menu-selected hover:text-settings-label disabled:opacity-50"
 								aria-label={refreshBusy ? t("settings.models.refreshing") : t("settings.models.refresh")}
 								disabled={refreshBusy}
@@ -667,7 +677,7 @@ export function AgentModelCombobox({
 						value={effectiveEffort}
 						choices={effortOptions.map((effort) => ({ value: effort }))}
 						defaultEffort={defaultEffort || undefined}
-						keepDefaultPick={preserveDefaultSelection}
+						keepDefaultPick={preserveDefaultSelection || tuning.defaultEffortWithoutModel !== undefined}
 						availability={effortAvailability}
 						disabled={disabled}
 						triggerClassName="w-fit"

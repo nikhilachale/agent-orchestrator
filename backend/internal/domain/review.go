@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"regexp"
+	"slices"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
@@ -350,4 +352,41 @@ type ReviewerHandle struct {
 	SessionID SessionID
 	Harness   ReviewerHarness
 	HandleID  string
+}
+
+// reviewRunMarkerPrefix starts the hidden marker AO's reviewer appends to the
+// GitHub review it posts; AO Cloud's reviewer uses the same prefix.
+const reviewRunMarkerPrefix = "<!-- ao-review-run:"
+
+// ReviewRunMarker is the hidden marker for a review posted by run runID.
+func ReviewRunMarker(runID string) string {
+	return reviewRunMarkerPrefix + runID + " -->"
+}
+
+// reviewRunMarkerPattern is a whole marker, so a person's review that quotes
+// only its prefix is not taken for AO's.
+var reviewRunMarkerPattern = regexp.MustCompile(`<!-- ao-review-run:[^\s>]* -->`)
+
+// HasReviewRunMarker reports whether a provider review body is AO's reviewer's.
+func HasReviewRunMarker(body string) bool {
+	return reviewRunMarkerPattern.MatchString(body)
+}
+
+// SideBySideReviewers lists the distinct reviewers a project runs together on
+// a session's PRs, each of which must approve. It is nil when one reviewer
+// applies: one is configured, or the session prefers its own.
+func SideBySideReviewers(session SessionRecord, config ProjectConfig) []ReviewerHarness {
+	if session.ReviewerHarness != "" || !session.ReviewerConfig.IsZero() {
+		return nil
+	}
+	var out []ReviewerHarness
+	for _, reviewer := range config.Reviewers {
+		if !slices.Contains(out, reviewer.Harness) {
+			out = append(out, reviewer.Harness)
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
 }

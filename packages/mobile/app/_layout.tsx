@@ -58,6 +58,7 @@ import { WindowOverlayHost } from "../lib/WindowOverlay";
 const SHEET_ROUTES: readonly { name: string; detents: readonly number[] | "fitToContents"; androidDetents?: readonly [number] }[] = [
 	{ name: "sheets/conversation-usage", detents: "fitToContents" },
 	{ name: "sheets/cloud-plan", detents: "fitToContents" },
+	{ name: "sheets/orchestrator-intro", detents: "fitToContents" },
 	{ name: "sheets/artifact-history", detents: [0.6, 0.95] },
 	{ name: "sheets/review-actions", detents: [0.6, 0.95], androidDetents: [0.6] },
 	{ name: "files/[sessionId]/review", detents: [0.5, 1] },
@@ -379,6 +380,17 @@ function Shell() {
 						}}
 					/>
 				))}
+				<Stack.Screen
+					name="sheets/machines"
+					options={{
+						...NAME_SHEET_OPTIONS,
+						title: "Machines",
+						sheetAllowedDetents: Platform.OS === "android" ? [0.6] : [0.6, 0.95],
+						sheetInitialDetentIndex: 0,
+						headerStyle: { backgroundColor: t.bgSurface },
+						contentStyle: { backgroundColor: t.bgSurface },
+					}}
+				/>
 				{/* A new Orchestrator Cloud project: on iOS a form sheet with a native
 				    bar, Cancel and Create in it, as the machine-name sheet has. On
 				    Android a page under the stack's top app bar, as manual connect

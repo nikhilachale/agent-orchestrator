@@ -28,6 +28,8 @@ import { buildIntake } from "./IntakeFields";
 import { ReviewerSelect, reviewerTrustWarning } from "./ReviewerSelect";
 import { ProjectSettingsEditor, type ProjectAgentPickerProps, type ProjectSettingsDraft } from "./ProjectSettingsEditor";
 import { CloudProjectSettingsAdapter } from "./CloudProjectSettingsForm";
+import { OrchestratorObjectiveSettings } from "./projectbots/OrchestratorObjectiveSettings";
+import { OrchestratorLookSettings } from "./projectbots/OrchestratorLookSettings";
 import { OrchestratorReposSettings } from "./projectbots/OrchestratorReposSettings";
 import { SettingsRow } from "./settings/SettingsRow";
 import { Button } from "./ui/button";
@@ -148,7 +150,7 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 	const intakeVisible = !isScratchProject && !!settings?.trackerIntakeEnabled;
 	const workspace = hostId ? remoteProjectQuery.data : workspaceQuery.data?.find((item) => item.id === projectId);
 	const developerMode = useUiStore((state) => state.developerMode);
-	const otherIntake = useOtherIntakeHosts(developerMode && intakeVisible ? workspace?.repoKey : undefined, { hostId, projectId });
+	const otherIntake = useOtherIntakeHosts(developerMode && intakeVisible ? workspace : undefined, { hostId, projectId });
 	const openProjectImport = useSessionImportStore((state) => state.openProjectImport);
 	const intake: TrackerIntakeConfig = config.trackerIntake ?? {};
 	const initialValues: ProjectSettingsDraft = {
@@ -254,6 +256,8 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 										values.reviewerPermissions,
 									),
 								},
+								// The form edits the first reviewer; the others stay configured.
+								...(config.reviewers ?? []).slice(1).filter(({ harness }) => harness !== values.reviewerHarness),
 							]
 						: undefined,
 					trackerIntake: buildIntake(
@@ -344,6 +348,8 @@ function SettingsBody({ project, projectId, hostId, hostConnected, onSaved, sect
 		modelScope={() => ""} defaultReviewer={(draft) => WORKER_DEFAULT_REVIEWERS[draft.workerAgent] ?? "claude-code"}
 		reviewerWarning={reviewerTrustWarning} intakeWarning={otherIntake.length ? t("settings.project.intakeElsewhere", { computers: otherIntake.join(", ") }) : undefined} save={save} saveUnchanged onSaveState={onSaveState}
 		modelHostId={hostId}
+		look={asOrchestrator ? (nameField) => <OrchestratorLookSettings nameField={nameField} projectId={projectId} target={hostId ? { hostId } : {}} name={project.identity?.name ?? project.name} look={project.identity?.color} /> : undefined}
+		objective={asOrchestrator ? <OrchestratorObjectiveSettings projectId={projectId} target={hostId ? { hostId } : {}} identity={project.identity} onSaved={() => void queryClient.invalidateQueries({ queryKey: projectQueryKey(projectId, hostId) })} /> : undefined}
 		repositories={asOrchestrator && workspace ? <OrchestratorReposSettings workspace={workspace} name={project.identity?.name ?? project.name} color={project.identity?.color} target={hostId ? { hostId } : {}} /> : undefined}
 		generalExtra={workspace && importableProject(workspace) ? <SettingsSection title={t("sessionImport.settingsTitle")} grouped>
 			<SettingsRow label={t("sessionImport.settingsLabel")} description={t("sessionImport.settingsDescription")}>

@@ -12,6 +12,7 @@ import (
 	stdctx "context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	kiroagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/kiro"
+	"github.com/aoagents/agent-orchestrator/backend/internal/box"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -117,6 +119,9 @@ type Deps struct {
 	Projects   Projects
 	RuleFiles  ProjectRuleFiles
 	Launcher   Launcher
+
+	// InstalledReviewer is the reviewer that runs for a harness; saved marks a stored choice no review has started from.
+	InstalledReviewer func(ctx stdctx.Context, harness domain.ReviewerHarness, saved bool) domain.ReviewerHarness
 	// ChatRecoveryDone gates operations that could mistake a recovering reviewer for an exited one.
 	ChatRecoveryDone <-chan struct{}
 	// RunLifecycle sets the review runs' time limits; zero fields take
@@ -142,6 +147,7 @@ type Engine struct {
 	projects   Projects
 	ruleFiles  ProjectRuleFiles
 	launcher   Launcher
+	installed  func(ctx stdctx.Context, harness domain.ReviewerHarness, saved bool) domain.ReviewerHarness
 	clock      func() time.Time
 	newID      func() string
 
@@ -153,7 +159,30 @@ type Engine struct {
 	triggerMu    sync.Mutex
 	triggerLocks map[domain.SessionID]*sync.Mutex
 
+	// cancelMu guards cancelGens, a per-worker count of Cancel calls. Cancel
+	// does not wait for the trigger lock, so a multi-reviewer trigger compares
+	// this count after each reviewer to learn that a cancel landed mid-fan-out.
+	cancelMu   sync.Mutex
+	cancelGens map[domain.SessionID]uint64
+
 	runs runLifecycleState
+}
+
+// cancelGen returns how many times Cancel has started for the worker.
+func (e *Engine) cancelGen(id domain.SessionID) uint64 {
+	e.cancelMu.Lock()
+	defer e.cancelMu.Unlock()
+	return e.cancelGens[id]
+}
+
+// noteCancel records that Cancel started for the worker.
+func (e *Engine) noteCancel(id domain.SessionID) {
+	e.cancelMu.Lock()
+	defer e.cancelMu.Unlock()
+	if e.cancelGens == nil {
+		e.cancelGens = make(map[domain.SessionID]uint64)
+	}
+	e.cancelGens[id]++
 }
 
 const autoReviewFailedRetryLimit = domain.AutoReviewFailedRetryLimit
@@ -176,6 +205,7 @@ func New(d Deps) *Engine {
 		projects:     d.Projects,
 		ruleFiles:    d.RuleFiles,
 		launcher:     d.Launcher,
+		installed:    d.InstalledReviewer,
 		clock:        clock,
 		newID:        newID,
 		triggerLocks: make(map[domain.SessionID]*sync.Mutex),
@@ -243,6 +273,10 @@ func (e *Engine) waitForChatRecovery(ctx stdctx.Context) error {
 // reviewer pane's handle so the UI can attach its terminal, and whether a new
 // pass was started (false when an existing run for the same commit was reused).
 type TriggerResult struct {
+	// ReviewerFailures lists configured reviewers that could not start while
+	// at least one other reviewer did. Their runs are recorded as failed
+	// (never approved); the trigger itself still succeeds.
+	ReviewerFailures []ReviewerFailure
 	Run              domain.ReviewRun
 	ReviewerHandleID string
 	Created          bool
@@ -396,11 +430,15 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	if worker.Metadata.WorkspacePath == "" {
 		return TriggerResult{}, errors.Errorf("%w: worker session %q has no workspace to review", ErrInvalid, workerID)
 	}
+	if box.Root(worker.Metadata.WorkspacePath) != "" {
+		return TriggerResult{}, errors.Errorf("%w: %w", ErrInvalid, ports.ErrWalledUnsupported)
+	}
 
-	prs, err := e.prs.ListPRsBySession(ctx, workerID)
+	trackedPRs, err := e.prs.ListPRsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	prs := trackedPRs
 	if len(prs) == 0 {
 		return TriggerResult{}, errors.Errorf("%w: %s", ErrInvalid, noTrackedPRMessage(worker, opts.BranchPRLookupFoundNone))
 	}
@@ -432,15 +470,200 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		return TriggerResult{}, errors.Errorf("%w: reviewer config: %w", ErrInvalid, err)
 	}
 
+	opts.Source = source
+
+	// A project with several configured reviewers (and no per-session or
+	// per-call reviewer choice) runs every reviewer independently against the
+	// same PR heads, sequentially. Each reviewer keeps its own review row,
+	// terminal and runs, so verdicts stay attributed per harness.
+	if override == "" && overrideConfig.IsZero() && worker.ReviewerHarness == "" && worker.ReviewerConfig.IsZero() {
+		selections, err := e.projectReviewerSelections(ctx, worker)
+		if err != nil {
+			return TriggerResult{}, err
+		}
+		if len(selections) > 1 {
+			return e.triggerConfiguredReviewers(ctx, worker, prs, trackedPRs, selections, opts, noOpenPR)
+		}
+	}
+
 	harness, config, err := e.reviewerSelection(ctx, worker)
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	return e.triggerReviewer(ctx, worker, prs, trackedPRs, runs, harness, config, opts, noOpenPR, nil)
+}
+
+// ReviewerFailure is one configured reviewer that failed to start.
+type ReviewerFailure struct {
+	Harness domain.ReviewerHarness `json:"harness"`
+	Error   string                 `json:"error"`
+}
+
+// triggerConfiguredReviewers runs one trigger pass per configured reviewer.
+// A failure in one reviewer never blocks the others: its runs are recorded as
+// failed (never approved) and reported in ReviewerFailures while another
+// reviewer started or is still running. A manual or agent trigger returns the
+// failure when no reviewer is reviewing; every trigger errors when no
+// configured reviewer could be started or reused.
+func (e *Engine) triggerConfiguredReviewers(ctx stdctx.Context, worker domain.SessionRecord, prs, trackedPRs []domain.PullRequest, selections []domain.ReviewerConfig, opts TriggerOptions, noOpenPR string) (TriggerResult, error) {
+	configured := make(map[domain.ReviewerHarness]bool, len(selections))
+	for _, sel := range selections {
+		configured[sel.Harness] = true
+	}
+	var combined TriggerResult
+	var errs, failures []error
+	// active reports that some reviewer started a pass or is still running one.
+	active := false
+	skipReasons := map[string]bool{}
+	// Cancel does not wait for this worker's trigger lock, so it can land
+	// between or during reviewer launches. Once one has started, no further
+	// reviewer starts.
+	gen := e.cancelGen(worker.ID)
+	for _, sel := range selections {
+		if e.cancelGen(worker.ID) != gen {
+			break
+		}
+		runs, err := e.store.ListReviewRunsBySession(ctx, worker.ID)
+		if err != nil {
+			return TriggerResult{}, err
+		}
+		res, err := e.triggerReviewer(ctx, worker, prs, trackedPRs, runs, sel.Harness, sel.AgentConfig, opts, noOpenPR, configured)
+		if err != nil {
+			wrapped := errors.Errorf("reviewer %s: %w", sel.Harness, err)
+			errs = append(errs, wrapped)
+			// A reviewer that already covers the head had nothing to start; that
+			// is not a failure to report while another reviewer started.
+			if !errors.Is(err, ErrHeadAlreadyReviewed) && !errors.Is(err, ErrReviewAlreadyRunning) {
+				failures = append(failures, wrapped)
+				combined.ReviewerFailures = append(combined.ReviewerFailures, ReviewerFailure{Harness: sel.Harness, Error: err.Error()})
+			}
+			if errors.Is(err, ErrReviewAlreadyRunning) {
+				// This reviewer's own pass is still running, so a review is in
+				// progress.
+				active = true
+			}
+			continue
+		}
+		if res.Created || HasRunningRun(reviewRunsForHarness(res.Runs, sel.Harness), sel.Harness) {
+			active = true
+		}
+		if res.SkipReason != "" {
+			skipReasons[res.SkipReason] = true
+		}
+		combined.CreatedRuns = append(combined.CreatedRuns, res.CreatedRuns...)
+		if res.Created && !combined.Created {
+			combined.Created = true
+			combined.Run = res.Run
+			combined.ReviewerHandleID = res.ReviewerHandleID
+			combined.ReviewerSurface = res.ReviewerSurface
+		}
+		if combined.Run.ID == "" {
+			combined.Run = res.Run
+		}
+		if combined.ReviewerHandleID == "" {
+			combined.ReviewerHandleID = res.ReviewerHandleID
+		}
+		if combined.ReviewerSurface.ReviewID == "" {
+			combined.ReviewerSurface = res.ReviewerSurface
+		}
+		// A cancel that started while this reviewer launched may have read the
+		// runs before its pass existed, so stop the pass here.
+		if e.cancelGen(worker.ID) != gen {
+			if res.Created {
+				if err := e.cancelReviewerPass(ctx, worker.ID, sel.Harness); err != nil {
+					return TriggerResult{}, err
+				}
+			}
+			break
+		}
+	}
+	if !combined.Created && len(skipReasons) == 1 {
+		for reason := range skipReasons {
+			combined.SkipReason = reason
+		}
+	}
+	// A person or agent asked for a review: when a reviewer failed to start and
+	// no other reviewer is reviewing, say so instead of answering as a reuse.
+	// Automatic sweeps keep the partial result and report reviewer_failed.
+	if !active && len(failures) > 0 && opts.Source != domain.ReviewTriggerAuto {
+		return TriggerResult{}, errors.Join(failures...)
+	}
+	// Every reviewer erroring is an error, unless one is still running while
+	// another failed to start: that failure is reported with the result.
+	if len(errs) == len(selections) && (len(failures) == 0 || !active) {
+		return TriggerResult{}, errors.Join(errs...)
+	}
+	runs, err := e.store.ListReviewRunsBySession(ctx, worker.ID)
+	if err != nil {
+		return TriggerResult{}, err
+	}
+	combined.Runs = runs
+	harnesses := make([]domain.ReviewerHarness, 0, len(selections))
+	for _, sel := range selections {
+		harnesses = append(harnesses, sel.Harness)
+	}
+	combined.Reviews = PlanReviewers(prs, runs, harnesses)
+	return combined, nil
+}
+
+// cancelReviewerPass interrupts one reviewer and cancels its in-flight passes,
+// as Cancel would have had it seen them.
+func (e *Engine) cancelReviewerPass(ctx stdctx.Context, workerID domain.SessionID, harness domain.ReviewerHarness) error {
+	review, ok, err := e.store.GetReviewBySessionAndHarness(ctx, workerID, harness)
+	if err != nil {
+		return err
+	}
+	hasReviewer := ok && review.ReviewerHandleID != ""
+	if hasReviewer {
+		if err := e.launcher.Cancel(ctx, review.ReviewerHandleID, harness); err != nil {
+			alive, aliveErr := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
+			if aliveErr != nil || alive {
+				return err
+			}
+		}
+	}
+	active, err := e.store.ListActiveReviewRunsBySession(ctx, workerID)
+	if err != nil {
+		return err
+	}
+	now := e.clock()
+	for _, run := range active {
+		if run.Harness != harness || !reviewRunInFlight(run.Status) {
+			continue
+		}
+		if err := e.cancelRun(ctx, run, review, hasReviewer, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// triggerReviewer runs one reviewer harness over the worker's PRs. configured
+// is non-nil only when several project reviewers run side by side: planning,
+// stale-run reconciliation and pane cleanup are then scoped to this harness
+// so one reviewer never cancels or destroys another configured reviewer.
+func (e *Engine) triggerReviewer(
+	ctx stdctx.Context,
+	worker domain.SessionRecord,
+	prs []domain.PullRequest,
+	trackedPRs []domain.PullRequest,
+	runs []domain.ReviewRun,
+	harness domain.ReviewerHarness,
+	config domain.AgentConfig,
+	opts TriggerOptions,
+	noOpenPR string,
+	configured map[domain.ReviewerHarness]bool,
+) (TriggerResult, error) {
+	override, overrideConfig, source, mode := opts.Harness, opts.Config, opts.Source, opts.InterfaceMode
+	workerID := worker.ID
+	multi := configured != nil
+	var err error
 	resolvedHarness := harness
 	resolvedConfig := config
 	hasHarnessOverride := override != ""
 	hasConfigOverride := false
 	if hasHarnessOverride {
+		override = e.installedReviewer(ctx, override, false)
 		harness = override
 		if override == resolvedHarness {
 			config = mergeReviewerAgentConfig(resolvedConfig, overrideConfig)
@@ -473,6 +696,16 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	reviewRows, err := e.store.ListReviewsBySession(ctx, workerID)
 	if err != nil {
 		return TriggerResult{}, err
+	}
+	if multi {
+		// Configured reviewers run side by side, so none releases another's pane.
+		kept := reviewRows[:0:0]
+		for _, row := range reviewRows {
+			if !configured[row.Harness] {
+				kept = append(kept, row)
+			}
+		}
+		reviewRows = kept
 	}
 	reviewRow, hasReview, err := e.store.GetReviewBySessionAndHarness(ctx, workerID, harness)
 	if err != nil {
@@ -515,7 +748,16 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, err
 		}
 	}
-	if reviewRunsCancellingForHarness(runs, harness) {
+	// With several configured reviewers, same-commit checks look only at this
+	// reviewer's own passes: another reviewer's pass on a head must not make
+	// this one's look already done. Legacy runs without a recorded harness
+	// belong to no reviewer (matching PlanReviewers and the auto-review
+	// coordinator).
+	ownRuns := runs
+	if multi {
+		ownRuns = reviewRunsForHarness(runs, harness)
+	}
+	if reviewRunsCancellingForHarness(ownRuns, harness) {
 		// The reviewer is still being stopped and may yet be force-killed;
 		// work handed to it now would die with it.
 		if source == domain.ReviewTriggerAuto {
@@ -523,8 +765,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		return TriggerResult{}, errors.Errorf("%w: %s is still stopping its previous review; try again in a few seconds", ErrReviewAlreadyRunning, harness)
 	}
-	hadRunningReviewer := HasRunningRun(runs, harness)
+	hadRunningReviewer := HasRunningRun(ownRuns, harness)
 	reviews := Plan(prs, runs)
+	if multi {
+		// Each configured reviewer judges every head on its own; another
+		// reviewer's verdict must not make this one's pass look up to date.
+		reviews = Plan(prs, reviewRunsForHarness(runs, harness))
+	}
 	if source == domain.ReviewTriggerAuto || opts.Rerun {
 		planner := Plan
 		if source == domain.ReviewTriggerAuto {
@@ -539,7 +786,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			// A person's rerun reuses the pass already running for this reviewer;
 			// an agent asked for new work and must hear that none started.
 			if opts.Rerun && source == domain.ReviewTriggerAgent {
-				return TriggerResult{}, nothingToReviewError(reviews, runs, harness, true, noOpenPR)
+				return TriggerResult{}, nothingToReviewError(reviews, ownRuns, harness, true, noOpenPR)
 			}
 			return TriggerResult{
 				Run:              firstReusableRun(reviews),
@@ -560,7 +807,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		// so refusing it makes the reviewer choice inert exactly when it is most
 		// useful. Ineligible PRs stay excluded: nothing can review those.
 		eligible := reviewState.Status == ReviewStateNeedsReview || (source != domain.ReviewTriggerAuto && reviewState.Status == ReviewStateChangesRequested) || (opts.Rerun && reviewState.Status != ReviewStateIneligible)
-		if source == domain.ReviewTriggerAuto && autoReviewHeadBlocked(runs, reviewState.PRURL, reviewState.TargetSHA, harness) {
+		if source == domain.ReviewTriggerAuto && autoReviewHeadBlocked(ownRuns, reviewState.PRURL, reviewState.TargetSHA, harness) {
 			eligible = false
 		}
 		switch {
@@ -569,13 +816,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		case opts.Rerun:
 			// An explicit rerun reviews the head again, except that one reviewer
 			// is never started twice on the same head concurrently.
-			if headRunningForHarness(runs, reviewState.PRURL, reviewState.TargetSHA, harness) {
+			if headRunningForHarness(ownRuns, reviewState.PRURL, reviewState.TargetSHA, harness) {
 				continue
 			}
 		case opts.RejectReviewedHead:
-			// Any pass on this head, running or complete, by any reviewer, means
-			// it is not due; the caller asked to hear about that, not reuse it.
-			if headHasReview(runs, reviewState.PRURL, reviewState.TargetSHA) {
+			// Any pass on this head, running or complete, by any reviewer (by this
+			// reviewer when several are configured), means it is not due; the
+			// caller asked to hear about that, not reuse it.
+			if headHasReview(ownRuns, reviewState.PRURL, reviewState.TargetSHA) {
 				continue
 			}
 		case !eligible && !secondOpinionWanted(reviewState, hasHarnessOverride, secondOpinionOverride, harness):
@@ -621,7 +869,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			worker.Metadata.WorkspacePath = checkout
 		}
 	}
-	replaceSurface := hasConfigOverride || replaceWorkspaceSurface
+	staleLaunchPolicy := hasReview && selectedMode != domain.ReviewerInterfaceChat && reviewRow.ReviewerHandleID != "" &&
+		!e.launcherPolicyCurrent(ctx, harness, reviewRow.ReviewerHandleID, reviewRow.ReviewerLaunchID)
+	replaceSurface := hasConfigOverride || replaceWorkspaceSurface || staleLaunchPolicy
 	now := e.clock()
 	reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, "", domain.ActivityActive, now)
 	if err != nil {
@@ -635,10 +885,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	// still running, its reviewer is left alone: replacing the pane would kill
 	// that review, which is not restarted here. The new task then queues behind
 	// it on the serving model and is recorded with that model, so the change
-	// is still seen, and applied, on the next trigger.
+	// is still seen, and applied, on the next trigger. A surface that is being
+	// replaced anyway (config override, new checkout, outdated launch policy)
+	// gets a fresh reviewer on config.Model, so there is no serving model to keep.
 	servingModel, servingKnown := launchedModel(runs, harness, reviewRow.ReviewerLaunchID)
 	modelChanged := servingKnown && servingModel != strings.TrimSpace(config.Model)
-	keepServingReviewer := modelChanged && hadRunningReviewer && !hasConfigOverride
+	keepServingReviewer := modelChanged && hadRunningReviewer && !replaceSurface
 	runModel := config.Model
 	if keepServingReviewer {
 		runModel = servingModel
@@ -696,6 +948,17 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		created = append(created, run)
 		reviews = replaceReviewLatestRun(reviews, reviewState.PRURL, reviewState.TargetSHA, run)
 	}
+	var supersededOnReplacement []domain.ReviewRun
+	if staleLaunchPolicy && (len(created) > 0 || len(restarted) > 0) {
+		tracked := pullRequestsByURL(trackedPRs)
+		for _, run := range otherRunsServedBy(runs, harness, reviewRow.ReviewerLaunchID, restarted) {
+			if pr, ok := tracked[run.PRURL]; ok && pr.HeadSHA != "" && pr.HeadSHA != run.TargetSHA {
+				supersededOnReplacement = append(supersededOnReplacement, run)
+				continue
+			}
+			restarted = append(restarted, run)
+		}
+	}
 	if len(created) == 0 && len(restarted) == 0 {
 		if modeChanging && mode == "" {
 			if err := e.stopReviewChatWork(ctx, reviewRow); err != nil {
@@ -717,7 +980,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			reviewRow.ControllerGeneration = ""
 		}
 		if opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
-			return TriggerResult{}, nothingToReviewError(reviews, runs, harness, opts.Rerun, noOpenPR)
+			return TriggerResult{}, nothingToReviewError(reviews, ownRuns, harness, opts.Rerun, noOpenPR)
 		}
 		return TriggerResult{Run: firstReusableRun(reviews), ReviewerHandleID: legacyReviewerHandle(reviewRow), Created: false, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
 	}
@@ -749,19 +1012,24 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	handleID := ""
 	spawned := false
 	previousStopped := false
+	probePreviousAlive := func() (bool, error) {
+		probeCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return e.launcher.Alive(probeCtx, previousHandleID, previousLaunchID)
+	}
 	rollbackReplacement := func(cause error) error {
 		rollbackNow := e.clock()
-		if handleID != "" {
-			if cleanupErr := e.launcher.Destroy(ctx, handleID); cleanupErr != nil {
-				cause = errors.Join(cause, errors.Errorf("cleanup replacement reviewer: %w", cleanupErr))
-			}
+		if cleanupErr := e.destroyFailedLaunch(ctx, handleID); cleanupErr != nil {
+			cause = errors.Join(cause, cleanupErr)
 		}
 		rollbackCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if hasReview {
+			var restoredActivity domain.ActivityState
 			if previousStopped {
 				previousReview.ControllerGeneration = ""
 				previousReview.ReviewerActivityState = domain.ActivityExited
+				restoredActivity = domain.ActivityExited
 			}
 			if previousReview.IsArchived || modeChanging || checkout != "" || (replaceSurface && selectedMode == domain.ReviewerInterfaceChat) {
 				if ok, rollbackErr := e.store.RestoreReviewLaunchState(rollbackCtx, previousReview, rollbackNow); rollbackErr != nil {
@@ -769,12 +1037,15 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				} else if !ok {
 					cause = errors.Join(cause, errors.Errorf("%w: reviewer %q", ErrNotFound, previousReview.ID))
 				}
-			} else if _, rollbackErr := e.upsertReview(rollbackCtx, worker, harness, previousHandleID, previousAgentSessionID, previousLaunchID, "", "", now); rollbackErr != nil {
+			} else if _, rollbackErr := e.upsertReview(rollbackCtx, worker, harness, previousHandleID, previousAgentSessionID, previousLaunchID, "", restoredActivity, now); rollbackErr != nil {
 				cause = errors.Join(cause, errors.Errorf("rollback review row: %w", rollbackErr))
 			}
 		}
 		if previousStopped {
 			if err := e.failRuns(rollbackCtx, restarted, domain.ReviewFailureLaunchFailed, cause); err != nil {
+				cause = errors.Join(cause, err)
+			}
+			if err := e.failRuns(rollbackCtx, supersededOnReplacement, domain.ReviewFailureLaunchFailed, cause); err != nil {
 				cause = errors.Join(cause, err)
 			}
 		}
@@ -856,15 +1127,27 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		launchSpec.ProjectEnv = projectEnv
 		launchSpec.InterfaceMode = selectedMode
 		launchSpec.DeferInitialMessage = deferInitialMessage
+		if staleLaunchPolicy && !modeChanging && reviewerHandleName(previousHandleID) == reviewerHandleID(workerID) {
+			launchSpec.ReplaceTerminalHandleID = previousHandleID
+		}
 		if selectedMode == domain.ReviewerInterfaceChat && !replaceSurface {
 			launchSpec.ProviderConversationID = reviewRow.ProviderConversationID
 		}
 		launch, err := e.launcher.Spawn(ctx, launchSpec)
 		if err != nil {
+			handleID = launch.HandleID
+			previousStopped = previousStopped || (handleID != "" && launchSpec.ReplaceTerminalHandleID != "")
+			// Spawn can fail after destroying the previous terminal pane.
+			if replaceSurface && !previousStopped && previousHandleID != "" && selectedMode != domain.ReviewerInterfaceChat {
+				if alive, aliveErr := probePreviousAlive(); aliveErr == nil && !alive {
+					previousStopped = true
+				}
+			}
 			return TriggerResult{}, rollbackReplacement(errors.Errorf("launch reviewer: %w", err))
 		}
 		handleID = launch.HandleID
 		spawned = true
+		previousStopped = previousStopped || launchSpec.ReplaceTerminalHandleID != ""
 		if launch.LaunchID != "" {
 			reviewRow.ReviewerLaunchID = launch.LaunchID
 		}
@@ -881,39 +1164,50 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, errors.Errorf("notify reviewer: %w", err))
 		}
 	}
+	failPostSpawn := func(err error, destroyHandle bool) error {
+		terminalHandover := len(restarted)+len(supersededOnReplacement) > 0
+		replacing := terminalHandover && spawned && replaceSurface && selectedMode != domain.ReviewerInterfaceChat
+		if replacing && previousHandleID != "" && !previousStopped {
+			// The same handle now belongs to the replacement launch.
+			if previousHandleID == handleID {
+				previousStopped = true
+			} else if alive, aliveErr := probePreviousAlive(); aliveErr == nil && !alive {
+				previousStopped = true
+			}
+		}
+		if previousReview.IsArchived || modeChanging || (checkout != "" && spawned) || replacing {
+			return rollbackReplacement(err)
+		}
+		if destroyHandle && handleID != "" {
+			destroyCtx, cancelDestroy := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 15*time.Second)
+			_ = e.launcher.Destroy(destroyCtx, handleID)
+			cancelDestroy()
+		}
+		settleCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return failRunsWithContext(settleCtx, domain.ReviewFailureLaunchFailed, err)
+	}
 	for _, stale := range pendingSupersedes {
 		if err := e.supersedeOlderRuns(ctx, workerID, stale.prURL, stale.targetSHA); err != nil {
-			if previousReview.IsArchived || modeChanging || (checkout != "" && spawned) {
-				return TriggerResult{}, rollbackReplacement(err)
-			}
-			if handleID != "" {
-				_ = e.launcher.Destroy(ctx, handleID)
-			}
-			return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
+			return TriggerResult{}, failPostSpawn(err, true)
+		}
+	}
+	supersededAt := e.clock()
+	for _, run := range supersededOnReplacement {
+		if _, err := e.transitionRun(ctx, run, inFlightRunStatuses, domain.ReviewRunSuperseded, domain.ReviewRunPatch{EndedAt: &supersededAt}); err != nil {
+			return TriggerResult{}, failPostSpawn(err, true)
 		}
 	}
 	if freshReviewer && persistedAgentSessionID == "" && reviewRow.ID != "" {
 		if _, err := e.store.UpdateReviewAgentSessionID(ctx, reviewRow.ID, ""); err != nil {
-			if previousReview.IsArchived || modeChanging || (checkout != "" && spawned) {
-				return TriggerResult{}, rollbackReplacement(err)
-			}
-			if handleID != "" {
-				_ = e.launcher.Destroy(ctx, handleID)
-			}
-			return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
+			return TriggerResult{}, failPostSpawn(err, true)
 		}
 	}
 	reviewRow, err = e.upsertReview(ctx, worker, harness, handleID, persistedAgentSessionID, reviewRow.ReviewerLaunchID, "", "", now)
 	if err != nil {
-		if previousReview.IsArchived || modeChanging || (checkout != "" && spawned) {
-			return TriggerResult{}, rollbackReplacement(err)
-		}
-		if handleID != "" && (checkout == "" || spawned) {
-			_ = e.launcher.Destroy(ctx, handleID)
-		}
-		return TriggerResult{}, failRuns(domain.ReviewFailureLaunchFailed, err)
+		return TriggerResult{}, failPostSpawn(err, checkout == "" || spawned)
 	}
-	if replaceSurface && previousHandleID != "" && previousHandleID != handleID {
+	if replaceSurface && !previousStopped && previousHandleID != "" && previousHandleID != handleID {
 		if err := e.launcher.Destroy(ctx, previousHandleID); err != nil {
 			if modeChanging || replaceWorkspaceSurface {
 				return TriggerResult{}, rollbackReplacement(errors.Errorf("destroy previous reviewer: %w", err))
@@ -1143,7 +1437,7 @@ func (e *Engine) SwitchReviewer(
 	if _, err := e.restoreReviewerLocked(ctx, workerID, worker, selected, selectedConfig); err != nil {
 		return SessionReviews{}, err
 	}
-	return e.listLocked(ctx, workerID, selected)
+	return e.listLocked(ctx, workerID, selected, nil)
 }
 
 // launchedModel returns the model the reviewer's current launch started
@@ -1176,6 +1470,40 @@ func reviewerPaneReusable(reviewRow domain.Review, hadRunningReviewer bool) bool
 		return true
 	}
 	return hadRunningReviewer
+}
+
+// otherRunsServedBy returns harness's running or launching passes served by
+// launchID, other than those already in skip.
+func otherRunsServedBy(runs []domain.ReviewRun, harness domain.ReviewerHarness, launchID string, skip []domain.ReviewRun) []domain.ReviewRun {
+	if strings.TrimSpace(launchID) == "" {
+		return nil
+	}
+	skipped := make(map[string]bool, len(skip))
+	for _, run := range skip {
+		skipped[run.ID] = true
+	}
+	var served []domain.ReviewRun
+	for _, run := range runs {
+		if (run.Harness != harness && run.Harness != "") || run.LaunchID != launchID || skipped[run.ID] {
+			continue
+		}
+		if run.Status == domain.ReviewRunRunning || run.Status == domain.ReviewRunLaunching {
+			served = append(served, run)
+		}
+	}
+	return served
+}
+
+type launchPolicyChecker interface {
+	PolicyCurrent(ctx stdctx.Context, harness domain.ReviewerHarness, handleID, launchID string) bool
+}
+
+func (e *Engine) launcherPolicyCurrent(ctx stdctx.Context, harness domain.ReviewerHarness, handleID, launchID string) bool {
+	checker, ok := e.launcher.(launchPolicyChecker)
+	if !ok {
+		return true
+	}
+	return checker.PolicyCurrent(ctx, harness, handleID, launchID)
 }
 
 func reviewRunsCancellingForHarness(runs []domain.ReviewRun, harness domain.ReviewerHarness) bool {
@@ -1379,7 +1707,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 	defer releaseHarness()
 	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: checkout, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
 	if err != nil {
-		return RestoreReviewerResult{}, errors.Errorf("restore reviewer: %w", err)
+		return RestoreReviewerResult{}, errors.Join(errors.Errorf("restore reviewer: %w", err), e.destroyFailedLaunch(ctx, launch.HandleID))
 	}
 	agentSessionID := review.AgentSessionID
 	if launch.AgentSessionID != "" {
@@ -1522,7 +1850,7 @@ func (e *Engine) restoreReviewerLocked(
 		InterfaceMode:          reviewRow.InterfaceMode,
 	})
 	if err != nil {
-		restoreErr := errors.Errorf("restore reviewer: %w", err)
+		restoreErr := errors.Join(errors.Errorf("restore reviewer: %w", err), e.destroyFailedLaunch(ctx, launch.HandleID))
 		if wasExited {
 			// The relaunch failed, so the reviewer is still gone.
 			if _, markErr := e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, agentSessionID, launchID, "", domain.ActivityExited, e.clock()); markErr != nil {
@@ -1549,6 +1877,18 @@ func (e *Engine) restoreReviewerLocked(
 		return RestoreReviewerResult{}, err
 	}
 	return RestoreReviewerResult{ReviewerHandleID: launch.HandleID, Restored: true}, nil
+}
+
+func (e *Engine) destroyFailedLaunch(ctx stdctx.Context, handleID string) error {
+	if handleID == "" {
+		return nil
+	}
+	cleanupCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := e.launcher.Destroy(cleanupCtx, handleID); err != nil {
+		return errors.Errorf("cleanup failed reviewer launch: %w", err)
+	}
+	return nil
 }
 
 // TeardownReviewerTerminal destroys reviewer panes before shutdown removes the
@@ -1746,10 +2086,25 @@ func (e *Engine) List(ctx stdctx.Context, workerID domain.SessionID) (SessionRev
 	if err != nil {
 		return SessionReviews{}, err
 	}
-	return e.listLocked(ctx, workerID, selectedHarness)
+	harnesses, err := e.multiReviewerHarnesses(ctx, worker)
+	if err != nil {
+		return SessionReviews{}, err
+	}
+	res, err := e.listLocked(ctx, workerID, selectedHarness, harnesses)
+	if err != nil {
+		return SessionReviews{}, err
+	}
+	if len(harnesses) > 1 {
+		prs, err := e.prs.ListPRsBySession(ctx, workerID)
+		if err != nil {
+			return SessionReviews{}, err
+		}
+		res.Reviews = PlanReviewers(prs, res.Runs, harnesses)
+	}
+	return res, nil
 }
 
-func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selectedHarness domain.ReviewerHarness) (SessionReviews, error) {
+func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selectedHarness domain.ReviewerHarness, configured []domain.ReviewerHarness) (SessionReviews, error) {
 	// List never repairs state itself. It lets the run lifecycle settle this
 	// session first so a poll never shows a run the next tick would end.
 	if _, err := e.evaluateSessionLocked(ctx, workerID); err != nil {
@@ -1778,13 +2133,13 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 	}
 	// A pass-only override reviewer retires once its runs are terminal: the
 	// --agent flag documents "for this pass only", so a temporary reviewer must
-	// not linger in the pane forever (#6862). The session's selected reviewer
-	// and any reviewer with an active pass always stay. A live idle pane is
+	// not linger in the pane forever (#6862). The session's selected reviewer,
+	// every reviewer configured alongside it, and any reviewer with an active pass always stay. A live idle pane is
 	// destroyed with the row: retiring the record alone would orphan the
 	// reviewer process.
 	for i := range reviewRows {
 		row := reviewRows[i]
-		if row.IsArchived || row.Harness == selectedHarness {
+		if row.IsArchived || row.Harness == selectedHarness || slices.Contains(configured, row.Harness) {
 			continue
 		}
 		if reviewRunsContainRunningForReview(runs, row) {
@@ -1888,6 +2243,9 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	if workerID == "" {
 		return CancelResult{}, errors.Errorf("%w: worker session id is required", ErrInvalid)
 	}
+	// Recorded before reading any run, so a multi-reviewer trigger that starts
+	// a reviewer this call cannot see still learns of the cancel and stops it.
+	e.noteCancel(workerID)
 	if err := e.waitForChatRecovery(ctx); err != nil {
 		return CancelResult{}, err
 	}
@@ -1899,6 +2257,10 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 		return CancelResult{}, errors.Errorf("%w: worker session %q", ErrNotFound, workerID)
 	}
 	harness, _, err := e.reviewerSelection(ctx, worker)
+	if err != nil {
+		return CancelResult{}, err
+	}
+	multiHarnesses, err := e.multiReviewerHarnesses(ctx, worker)
 	if err != nil {
 		return CancelResult{}, err
 	}
@@ -1929,7 +2291,7 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 		if err != nil {
 			return CancelResult{}, err
 		}
-		return CancelResult{ReviewerHandleID: handle, Reviews: Plan(prs, runs)}, nil
+		return CancelResult{ReviewerHandleID: handle, Reviews: PlanReviewers(prs, runs, multiHarnesses)}, nil
 	}
 	// Several reviewers may be running on this worker at once; cancel stops
 	// all of them. The selected reviewer is cancelled first and its handle is
@@ -1959,21 +2321,8 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 			// Legacy rows have no harness; they belong to the reported reviewer.
 			review, hasReviewer = reviewers[0], true
 		}
-		if run.Status == domain.ReviewRunQueued || !hasReviewer {
-			// Nothing was started for this pass, so there is nothing to stop.
-			if _, err := e.transitionRun(ctx, run, []domain.ReviewRunStatus{run.Status}, domain.ReviewRunCancelled, domain.ReviewRunPatch{CancelledBy: domain.ReviewCancelledByUser, EndedAt: &now}); err != nil {
-				return CancelResult{}, err
-			}
-			continue
-		}
-		moved, err := e.transitionRun(ctx, run, []domain.ReviewRunStatus{domain.ReviewRunLaunching, domain.ReviewRunRunning}, domain.ReviewRunCancelling, domain.ReviewRunPatch{CancelledBy: domain.ReviewCancelledByUser, CancelRequestedAt: &now})
-		if err != nil {
+		if err := e.cancelRun(ctx, run, review, hasReviewer, now); err != nil {
 			return CancelResult{}, err
-		}
-		if moved && e.cancelConfirmed(ctx, review) {
-			if _, err := e.transitionRun(ctx, run, []domain.ReviewRunStatus{domain.ReviewRunCancelling}, domain.ReviewRunCancelled, domain.ReviewRunPatch{EndedAt: &now}); err != nil {
-				return CancelResult{}, err
-			}
 		}
 	}
 	cancelled := make([]domain.ReviewRun, 0, len(running))
@@ -1994,7 +2343,23 @@ func (e *Engine) Cancel(ctx stdctx.Context, workerID domain.SessionID) (CancelRe
 	if err != nil {
 		return CancelResult{}, err
 	}
-	return CancelResult{ReviewerHandleID: primaryHandle, Reviews: Plan(prs, runs), CancelledRuns: cancelled}, nil
+	return CancelResult{ReviewerHandleID: primaryHandle, Reviews: PlanReviewers(prs, runs, multiHarnesses), CancelledRuns: cancelled}, nil
+}
+
+// cancelRun moves one in-flight run towards cancelled, once its reviewer (when
+// it has one) was interrupted.
+func (e *Engine) cancelRun(ctx stdctx.Context, run domain.ReviewRun, review domain.Review, hasReviewer bool, now time.Time) error {
+	if run.Status == domain.ReviewRunQueued || !hasReviewer {
+		// Nothing was started for this pass, so there is nothing to stop.
+		_, err := e.transitionRun(ctx, run, []domain.ReviewRunStatus{run.Status}, domain.ReviewRunCancelled, domain.ReviewRunPatch{CancelledBy: domain.ReviewCancelledByUser, EndedAt: &now})
+		return err
+	}
+	moved, err := e.transitionRun(ctx, run, []domain.ReviewRunStatus{domain.ReviewRunLaunching, domain.ReviewRunRunning}, domain.ReviewRunCancelling, domain.ReviewRunPatch{CancelledBy: domain.ReviewCancelledByUser, CancelRequestedAt: &now})
+	if err != nil || !moved || !e.cancelConfirmed(ctx, review) {
+		return err
+	}
+	_, err = e.transitionRun(ctx, run, []domain.ReviewRunStatus{domain.ReviewRunCancelling}, domain.ReviewRunCancelled, domain.ReviewRunPatch{EndedAt: &now})
+	return err
 }
 
 // cancelConfirmed reports whether an interrupted reviewer has already
@@ -2166,6 +2531,25 @@ func (e *Engine) reviewerSelection(
 	ctx stdctx.Context,
 	worker domain.SessionRecord,
 ) (domain.ReviewerHarness, domain.AgentConfig, error) {
+	harness, config, err := e.savedReviewerSelection(ctx, worker)
+	if err != nil {
+		return "", domain.AgentConfig{}, err
+	}
+	_, started, err := e.store.GetReviewBySessionAndHarness(ctx, worker.ID, harness)
+	return e.installedReviewer(ctx, harness, !started), config, err
+}
+
+func (e *Engine) installedReviewer(ctx stdctx.Context, harness domain.ReviewerHarness, saved bool) domain.ReviewerHarness {
+	if e.installed == nil {
+		return harness
+	}
+	return e.installed(ctx, harness, saved)
+}
+
+func (e *Engine) savedReviewerSelection(
+	ctx stdctx.Context,
+	worker domain.SessionRecord,
+) (domain.ReviewerHarness, domain.AgentConfig, error) {
 	if worker.ReviewerHarness != "" || !worker.ReviewerConfig.IsZero() {
 		harness := worker.ReviewerHarness
 		projectHarness, projectConfig, err := e.projectReviewerSelection(ctx, worker)
@@ -2176,7 +2560,7 @@ func (e *Engine) reviewerSelection(
 			harness = projectHarness
 		}
 		baseConfig := domain.AgentConfig{}
-		if harness == projectHarness {
+		if domain.SameAgent(domain.AgentHarness(harness), domain.AgentHarness(projectHarness)) {
 			baseConfig = projectConfig
 		}
 		return harness, mergeReviewerAgentConfig(baseConfig, worker.ReviewerConfig), nil
@@ -2208,22 +2592,63 @@ func (e *Engine) projectReviewerSelection(
 	ctx stdctx.Context,
 	worker domain.SessionRecord,
 ) (domain.ReviewerHarness, domain.AgentConfig, error) {
+	selections, err := e.projectReviewerSelections(ctx, worker)
+	if err != nil {
+		return "", domain.AgentConfig{}, err
+	}
+	return selections[0].Harness, selections[0].AgentConfig, nil
+}
+
+// multiReviewerHarnesses returns the configured reviewer harnesses when the
+// worker runs several reviewers side by side, or nil when a single reviewer
+// applies (one configured, or a session-level reviewer preference).
+func (e *Engine) multiReviewerHarnesses(ctx stdctx.Context, worker domain.SessionRecord) ([]domain.ReviewerHarness, error) {
+	if worker.ReviewerHarness != "" || !worker.ReviewerConfig.IsZero() {
+		return nil, nil
+	}
+	selections, err := e.projectReviewerSelections(ctx, worker)
+	if err != nil || len(selections) < 2 {
+		return nil, err
+	}
+	out := make([]domain.ReviewerHarness, 0, len(selections))
+	for _, sel := range selections {
+		out = append(out, sel.Harness)
+	}
+	return out, nil
+}
+
+// projectReviewerSelections returns every reviewer the project configures, in
+// order, with duplicate harnesses collapsed to their first entry (a harness
+// owns exactly one review row per session). With no configured reviewer it
+// returns the single inherited default. The result is never empty.
+func (e *Engine) projectReviewerSelections(
+	ctx stdctx.Context,
+	worker domain.SessionRecord,
+) ([]domain.ReviewerConfig, error) {
 	var cfg domain.ProjectConfig
 	if e.projects != nil {
 		if proj, ok, err := e.projects.GetProject(ctx, string(worker.ProjectID)); err != nil {
-			return "", domain.AgentConfig{}, err
+			return nil, err
 		} else if ok {
 			cfg = proj.Config
 		}
 	}
-	if len(cfg.Reviewers) > 0 {
-		return cfg.Reviewers[0].Harness, cfg.Reviewers[0].AgentConfig, nil
+	if len(cfg.Reviewers) == 0 {
+		if harness, config := cfg.DefaultWorkerReviewer(); harness != "" {
+			return []domain.ReviewerConfig{{Harness: harness, AgentConfig: config}}, nil
+		}
+		return []domain.ReviewerConfig{{Harness: cfg.ResolveReviewerHarness(worker.Harness)}}, nil
 	}
-	harness, config := cfg.DefaultWorkerReviewer()
-	if harness != "" {
-		return harness, config, nil
+	seen := make(map[domain.ReviewerHarness]bool, len(cfg.Reviewers))
+	out := make([]domain.ReviewerConfig, 0, len(cfg.Reviewers))
+	for _, rv := range cfg.Reviewers {
+		if seen[rv.Harness] {
+			continue
+		}
+		seen[rv.Harness] = true
+		out = append(out, domain.ReviewerConfig{Harness: rv.Harness, AgentConfig: rv.AgentConfig})
 	}
-	return cfg.ResolveReviewerHarness(worker.Harness), domain.AgentConfig{}, nil
+	return out, nil
 }
 
 func (e *Engine) projectEnv(ctx stdctx.Context, id domain.ProjectID) (map[string]string, error) {

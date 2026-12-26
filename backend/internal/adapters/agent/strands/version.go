@@ -22,7 +22,7 @@ func checkVersion(ctx context.Context, binary string) error {
 		return errors.Errorf("strands: check CLI version: %w", err)
 	}
 	if strings.TrimSpace(string(output)) != "0.2.0" {
-		return errors.New("strands: this experimental adapter requires CLI 0.2.0")
+		return refuseConfig("Orchestrator supports only Strands CLI 0.2.0, but another version is installed. Reinstall Strands in Settings, Agents, then try again.")
 	}
 	return nil
 }

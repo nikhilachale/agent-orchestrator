@@ -272,7 +272,7 @@ export function HarnessModelsPanel({ agentId, hostId, installed, needsLogin, onO
 		{error ? <p role="alert" className="text-xs text-error">{error}</p> : null}
 		{catalog.isPending ? null
 			: !models.length && endpointUnlisted && !normalizedModelSearch ? null
-			: !allModels?.length && isRefreshingCatalog(catalog.data) ? <p role="status" className="px-3 py-6 text-center text-sm text-settings-muted">{t("settings.models.refreshing")}</p>
+			: !catalogModels.length && isRefreshingCatalog(catalog.data) ? <p role="status" className="px-3 py-6 text-center text-sm text-settings-muted">{t("settings.models.refreshing")}</p>
 			: !models.length ? <p className="px-3 py-6 text-center text-sm text-settings-muted">{t(normalizedModelSearch ? "settings.options.noMatches" : acceptsDirectModel ? "settings.harness.models.directEntry" : "settings.harness.models.empty", { agent })}</p>
 			: <ul className={cn(HARNESS_CARD_CLASS, "settings-thin-scrollbar min-h-0 flex-initial overflow-y-auto overscroll-contain")} tabIndex={0} aria-label={t("settings.harness.models.title")}>
 				{visibleModels.map((model) => <li key={model.id} className={cn(HARNESS_CARD_ROW_CLASS, "shrink-0 gap-4")}>

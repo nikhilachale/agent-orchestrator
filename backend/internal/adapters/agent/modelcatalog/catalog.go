@@ -1183,6 +1183,8 @@ func CatalogFingerprint(ctx context.Context, agentID, binary, workingDir string,
 	switch agentID {
 	case "opencode", "opencode-v2", "pi", "omp", "kimchi", "prime-agent", "kimi", "auggie", "kiro", "codewhale", "kilocode", "crush", "mimo-code", "command-code":
 		config += ";providers-v2=" + strings.Join(configuredProviders(ctx, agentID, env), ",") + providerCatalogFingerprint(agentID, env)
+	case "neovate":
+		config += ";keyed=" + strings.Join(neovateKeyedProviders(env), ",")
 	case "aider":
 		// Catalogs cached before Aider models carried their LiteLLM provider.
 		config += ";providers-v1"

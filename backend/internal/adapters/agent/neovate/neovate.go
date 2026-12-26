@@ -29,6 +29,7 @@ func New() *Plugin { return &Plugin{} }
 
 var _ adapters.Adapter = (*Plugin)(nil)
 var _ ports.AgentExitDetector = (*Plugin)(nil)
+
 var _ ports.AgentRuntimeLaunchEnv = (*Plugin)(nil)
 
 // AugmentRuntimeLaunchEnv stops Neovate from upgrading itself past the pinned release.

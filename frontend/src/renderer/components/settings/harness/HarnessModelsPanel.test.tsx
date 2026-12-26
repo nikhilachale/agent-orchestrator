@@ -166,6 +166,12 @@ describe("HarnessModelsPanel", () => {
 		</QueryClientProvider>,
 	);
 
+	it("keeps saved endpoint models listed while discovery is still running", async () => {
+		h.catalog = { source: "configured", models: [], refreshState: "refreshing" };
+		renderUnlisted(unlistedEndpoint("gateway-large", ["gateway-large"]));
+		expect(await screen.findByRole("switch", { name: /gateway-large/ })).toBeInTheDocument();
+	});
+
 	it("adds a model ID to an endpoint that lists none, saving the whole list", async () => {
 		h.catalog = { source: "configured", models: [{ id: "gateway-large", label: "gateway-large", isDefault: true }, { id: "gateway-small", label: "gateway-small" }] };
 		endpoint.set.mockClear();

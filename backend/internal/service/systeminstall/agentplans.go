@@ -68,6 +68,14 @@ var agentDocumentationURLs = map[Target]string{
 	TargetFreebuff:        "https://www.npmjs.com/package/freebuff",
 }
 
+func (s requestPlanner) planNeovate() Plan {
+	plan := s.planNPM(TargetNeovate, neovatePackage+"@0.28.5")
+	plan.Package = neovatePackage
+	return plan
+}
+
+const neovatePackage = "@neovate/code"
+
 func (s requestPlanner) agentMethodPlans(target Target, operation AgentOperation) []Plan {
 	var plans []Plan
 	switch target {
@@ -274,9 +282,7 @@ func (s requestPlanner) agentMethodPlans(target Target, operation AgentOperation
 		}
 		plans = []Plan{{Target: target, Unsupported: true, Method: "manual", Reason: reason}}
 	case TargetNeovate:
-		plan := s.planNPM(target, "@neovate/code@0.28.5")
-		plan.Package = "@neovate/code"
-		plans = []Plan{plan}
+		plans = []Plan{s.planNeovate()}
 	case TargetMiniMaxCode:
 		// The official installers install npm latest into ~/.minimax-code
 		// (%USERPROFILE%\.minimax-code on Windows) with a private Node runtime

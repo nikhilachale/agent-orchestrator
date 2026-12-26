@@ -1,6 +1,7 @@
 package modelcatalog
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -17,6 +18,16 @@ func TestNeovateModelsComeOnlyFromNativeConfiguration(t *testing.T) {
 	}
 	if got := Base("neovate"); got.AllowCustom || got.CustomModelEntry != "configured" {
 		t.Fatalf("model policy = %#v", got)
+	}
+}
+
+func TestNeovateCatalogFingerprintFollowsKeyPresence(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fingerprint := func(key string) string {
+		return CatalogFingerprint(context.Background(), "neovate", "", t.TempDir(), map[string]string{"OPENAI_API_KEY": key})
+	}
+	if fingerprint("") == fingerprint("one") || fingerprint("one") != fingerprint("two") {
+		t.Fatal("fingerprint must change with key presence and not with its value")
 	}
 }
 

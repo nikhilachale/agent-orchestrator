@@ -2,6 +2,7 @@ package modelcatalog
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -48,16 +49,22 @@ func parseNeovateModels(raw []byte) ([]ports.AgentModelInfo, error) {
 // neovateEnvModels returns the built-in models whose provider key is set, in
 // provider preference order.
 func neovateEnvModels(env map[string]string) []ports.AgentModelInfo {
-	var models []ports.AgentModelInfo
-	for _, provider := range neovateBuiltInProviders {
-		for _, name := range provider.env {
-			if envValue(env, name) != "" {
-				models = append(models, neovateProviderModels(provider.id)...)
-				break
-			}
-		}
+	ids := neovateKeyedProviders(env)
+	models := make([]ports.AgentModelInfo, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, neovateProviderModels(id)...)
 	}
 	return models
+}
+
+func neovateKeyedProviders(env map[string]string) []string {
+	var ids []string
+	for _, provider := range neovateBuiltInProviders {
+		if slices.ContainsFunc(provider.env, func(name string) bool { return envValue(env, name) != "" }) {
+			ids = append(ids, provider.id)
+		}
+	}
+	return ids
 }
 
 // neovateAllModels returns every built-in model. One whose provider has no

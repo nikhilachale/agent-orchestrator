@@ -2,6 +2,7 @@ package strands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -19,8 +20,11 @@ func TestHooksStayOutsideWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(cmd, " ")
-	if !strings.Contains(joined, hookPath(cfg.DataDir)) {
+	module, err := json.Marshal(hookPath(cfg.DataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(cmd, " "), string(module)) {
 		t.Fatal(cmd)
 	}
 	before, err := os.ReadFile(hookPath(cfg.DataDir))

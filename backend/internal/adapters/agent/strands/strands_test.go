@@ -32,7 +32,7 @@ func setup(t *testing.T, config string) (*Plugin, ports.LaunchConfig) {
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return &Plugin{resolvedBinary: "strands"}, ports.LaunchConfig{SessionID: "ao-1", NativeSessionID: "native-1", DataDir: t.TempDir(), WorkspacePath: t.TempDir()}
+	return &Plugin{resolvedBinary: "strands", versionCheck: func(context.Context, string) error { return nil }}, ports.LaunchConfig{SessionID: "ao-1", NativeSessionID: "native-1", DataDir: t.TempDir(), WorkspacePath: t.TempDir()}
 }
 
 func argValue(args []string, flag string) string {
@@ -386,6 +386,20 @@ func TestRuntimeLaunchEnvPreloadsNodeHookWorkaround(t *testing.T) {
 	if strings.Count(env["NODE_OPTIONS"], "--import") != 1 {
 		t.Fatalf("preload duplicated: %q", env["NODE_OPTIONS"])
 	}
+	t.Setenv("NODE_OPTIONS", "--from-daemon")
+	cleared := map[string]string{"NODE_OPTIONS": ""}
+	p.AugmentRuntimeLaunchEnv(cleared, cfg.DataDir, "ao-1", "launch-3")
+	if cleared["NODE_OPTIONS"] != want {
+		t.Fatalf("an empty launch value kept the daemon's options: %q", cleared["NODE_OPTIONS"])
+	}
+}
+
+func TestResolveBinaryRefusesACachedCLIReplacedByAnotherVersion(t *testing.T) {
+	p, _ := setup(t, `{}`)
+	p.versionCheck = func(context.Context, string) error { return errors.New("wrong version") }
+	if path, err := p.ResolveBinary(context.Background()); err == nil {
+		t.Fatalf("resolved %q without the supported version", path)
+	}
 }
 
 func TestNodePreloadHidesSynchronousModuleHooks(t *testing.T) {
@@ -422,9 +436,7 @@ func TestNodePreloadLeavesChildNodeOptionsAsLaunched(t *testing.T) {
 	}
 	child := `const { execFileSync } = require("node:child_process");
 process.stdout.write(execFileSync(process.execPath, ["-p", "JSON.stringify(process.env.NODE_OPTIONS ?? null)"], { encoding: "utf8" }));`
-	// The exact token AO launches with; a placeholder keeps withNodePreload from
-	// falling back to this process's own NODE_OPTIONS.
-	preload := strings.TrimSpace(strings.TrimSuffix(withNodePreload("--placeholder", path), "--placeholder"))
+	preload := withNodePreload("", path)
 	for _, tc := range []struct{ options, want string }{
 		{preload + " --max-old-space-size=4096", `"--max-old-space-size=4096"`},
 		{preload, "null"},

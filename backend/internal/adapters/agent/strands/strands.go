@@ -28,6 +28,7 @@ type Plugin struct {
 	resolvedBinary string
 	nativeHomeMu   sync.RWMutex
 	nativeHome     string
+	versionCheck   func(context.Context, string) error
 }
 
 var _ ports.Agent = (*Plugin)(nil)
@@ -37,7 +38,7 @@ var _ ports.AgentExitDetector = (*Plugin)(nil)
 var _ ports.StartupInputReadinessSignaler = (*Plugin)(nil)
 
 // New constructs the Strands adapter.
-func New() *Plugin { return &Plugin{} }
+func New() *Plugin { return &Plugin{versionCheck: checkVersion} }
 
 // ExitDetectionMode uses AO's process supervisor: Strands plugins get no session-end callback.
 func (*Plugin) ExitDetectionMode() ports.AgentExitDetectionMode {
@@ -329,7 +330,8 @@ func (p *Plugin) SessionInfo(ctx context.Context, ref ports.SessionRef) (ports.S
 
 var binarySpec = binaryutil.BinarySpec{Label: "strands", Names: []string{"strands"}, WinNames: []string{"strands.cmd", "strands.exe", "strands"}, UnixPaths: []string{"/usr/local/bin/strands", "/opt/homebrew/bin/strands"}, UnixHomePaths: binaryutil.NodeManagedUnixHomePaths("strands"), NodeManaged: true, WinPaths: []binaryutil.WinPath{{Base: binaryutil.WinAppData, Parts: []string{"npm", "strands.cmd"}}}}
 
-// ResolveBinary locates the separately installed official Strands CLI.
+// ResolveBinary locates the separately installed official Strands CLI and
+// checks its version each time, because it can be replaced outside AO.
 func (p *Plugin) ResolveBinary(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -337,13 +339,16 @@ func (p *Plugin) ResolveBinary(ctx context.Context) (string, error) {
 	p.binaryMu.Lock()
 	defer p.binaryMu.Unlock()
 	if p.resolvedBinary != "" {
-		return p.resolvedBinary, nil
+		if p.versionCheck(ctx, p.resolvedBinary) == nil {
+			return p.resolvedBinary, nil
+		}
+		p.resolvedBinary = ""
 	}
 	path, err := binaryutil.ResolveBinary(ctx, binarySpec)
 	if err != nil {
 		return "", err
 	}
-	if err := checkVersion(ctx, path); err != nil {
+	if err := p.versionCheck(ctx, path); err != nil {
 		return "", err
 	}
 	p.resolvedBinary = path

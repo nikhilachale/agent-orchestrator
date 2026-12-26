@@ -24,17 +24,17 @@ func (p *Plugin) AugmentRuntimeLaunchEnv(env map[string]string, dataDir string, 
 	}
 	env["STRANDS_CLI_MCP_DISCOVERY"] = "off"
 	if dataDir != "" {
-		env["NODE_OPTIONS"] = withNodePreload(env["NODE_OPTIONS"], nodePreloadPath(dataDir))
+		current, set := env["NODE_OPTIONS"]
+		if !set {
+			current = os.Getenv("NODE_OPTIONS")
+		}
+		env["NODE_OPTIONS"] = withNodePreload(current, nodePreloadPath(dataDir))
 		env["AO_STRANDS_NODE_HOOK_WORKAROUND"] = "1"
 	}
 }
 
-// withNodePreload adds AO's Strands preload ahead of any NODE_OPTIONS the
-// launch already carries, falling back to the daemon's own value.
+// withNodePreload adds AO's Strands preload ahead of the current NODE_OPTIONS.
 func withNodePreload(current, path string) string {
-	if current == "" {
-		current = os.Getenv("NODE_OPTIONS")
-	}
 	slashed := filepath.ToSlash(path)
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed // Windows drive paths need file:///C:/...

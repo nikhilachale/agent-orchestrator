@@ -1,6 +1,7 @@
 package session
 
 import (
+	"slices"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -11,13 +12,15 @@ func deriveKanbanPresentation(
 	rec domain.SessionRecord,
 	prs []domain.PRFacts,
 	runs []domain.CurrentHeadReviewRun,
+	reviewers []domain.ReviewerHarness,
 	interrupted bool,
+	onlySubagentsActive bool,
 	now time.Time,
 	signalCapable bool,
 ) contract.KanbanPresentation {
 	return contract.DeriveKanbanPresentation(
-		toContractKanbanSessionFacts(rec, interrupted, signalCapable),
-		toContractKanbanPRFacts(prs, runs),
+		toContractKanbanSessionFacts(rec, interrupted, onlySubagentsActive, signalCapable),
+		toContractKanbanPRFacts(prs, runs, reviewers),
 		now,
 		noSignalGrace,
 	)
@@ -27,14 +30,15 @@ func deriveKanbanPresentation(
 // lifecycle.Manager.ReconcileSessionOutputType maintains, as the source of
 // truth for artifact-output placement rather than re-scanning the artifact
 // directory on every Kanban derivation.
-func toContractKanbanSessionFacts(rec domain.SessionRecord, interrupted, signalCapable bool) contract.KanbanSessionFacts {
+func toContractKanbanSessionFacts(rec domain.SessionRecord, interrupted, onlySubagentsActive, signalCapable bool) contract.KanbanSessionFacts {
 	return contract.KanbanSessionFacts{
-		SessionFacts:      toContractSessionFacts(rec, signalCapable),
-		Interrupted:       interrupted,
-		HasArtifactOutput: rec.OutputType.HasArtifact(),
-		AutoReview:        rec.AutoReviewEnabled,
-		AutoInjectReview:  rec.AutoInjectReview,
-		AutoInjectCI:      rec.AutoInjectCI,
+		SessionFacts:        toContractSessionFacts(rec, signalCapable),
+		Interrupted:         interrupted,
+		OnlySubagentsActive: onlySubagentsActive,
+		HasArtifactOutput:   rec.OutputType.HasArtifact(),
+		AutoReview:          rec.AutoReviewEnabled,
+		AutoInjectReview:    rec.AutoInjectReview,
+		AutoInjectCI:        rec.AutoInjectCI,
 		// Only a person's prompt resumes a done session. LatestInteractionAt
 		// also counts messages from other sessions, such as an orchestrator's
 		// note after the merge, which must leave the session done.
@@ -51,7 +55,9 @@ func prSettledAt(pr domain.PRFacts) time.Time {
 	return pr.StateChangedAt
 }
 
-func toContractKanbanPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) []contract.KanbanPRFacts {
+// toContractKanbanPRFacts takes the reviewers that must each approve, nil when
+// a single reviewer applies.
+func toContractKanbanPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, reviewers []domain.ReviewerHarness) []contract.KanbanPRFacts {
 	byPR := make(map[string]contract.KanbanReviewRunFacts, len(runs))
 	for _, run := range runs {
 		facts := byPR[run.PRURL]
@@ -64,6 +70,14 @@ func toContractKanbanPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadRevi
 		facts.RetryExhausted = facts.RetryExhausted ||
 			(run.Status == domain.ReviewRunFailed && (run.AutoRetryBlocked || run.FailedAutoRuns >= domain.AutoReviewFailedRetryLimit))
 		byPR[run.PRURL] = facts
+	}
+	for url, facts := range byPR {
+		facts.ApprovalMissing = slices.ContainsFunc(reviewers, func(reviewer domain.ReviewerHarness) bool {
+			return !slices.ContainsFunc(runs, func(run domain.CurrentHeadReviewRun) bool {
+				return run.PRURL == url && run.Harness == reviewer && run.Verdict == domain.VerdictApproved
+			})
+		})
+		byPR[url] = facts
 	}
 
 	out := make([]contract.KanbanPRFacts, len(prs))
